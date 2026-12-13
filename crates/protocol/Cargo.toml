@@ -1,5 +1,5 @@
 [package]
-name = "prima_materia_shared"
+name = "protocol"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -9,5 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-bevy_renet2 = { workspace = true, features = ["serde"] }
+sim = { workspace = true, features = ["serde"] }
+bevy_renet2.workspace = true
 serde.workspace = true
+postcard.workspace = true

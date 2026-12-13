@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     net::{SocketAddr, UdpSocket},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -10,14 +10,14 @@ use bevy_renet2::{
         NativeSocket, NetcodeServerPlugin, NetcodeServerTransport, NetcodeTransportError,
         ServerAuthentication, ServerSetupConfig,
     },
-    prelude::{ClientId, RenetServer, RenetServerPlugin, ServerEvent},
+    prelude::{ClientId, RenetReceive, RenetServer, RenetServerPlugin, ServerEvent},
 };
 use clap::Parser;
-use prima_materia_shared::{
-    ClientChannel, DEFAULT_MAX_CLIENTS, DEFAULT_SERVER_ADDR, PROTOCOL_ID, PlayerInput,
-    PlayerSnapshot, SERVER_TICK_HZ, SNAPSHOT_HZ, ServerChannel, ServerMessage, connection_config,
-    step_player_position,
+use protocol::{
+    ClientChannel, ClientMessage, DEFAULT_MAX_CLIENTS, DEFAULT_SERVER_ADDR, PROTOCOL_ID,
+    PlayerSnapshot, SNAPSHOT_TICK_INTERVAL, ServerChannel, ServerMessage, connection_config,
 };
+use sim::{EntityId, PlayerInput, SERVER_TICK_HZ};
 
 #[derive(Debug, Parser)]
 #[command(about = "Prima Materia dedicated game server")]
@@ -41,19 +41,23 @@ enum ServerError {
     Io(#[from] std::io::Error),
 }
 
-#[derive(Debug, Component)]
-struct NetworkPlayer {
-    id: ClientId,
-    position: [f32; 3],
-    input: PlayerInput,
-}
+#[derive(Debug, Default, Resource, Deref, DerefMut)]
+struct Simulation(sim::World);
 
 #[derive(Debug, Default, Resource)]
 struct Lobby {
-    players: HashMap<ClientId, Entity>,
-    server_tick: u64,
-    snapshot_accumulator: f32,
+    players: HashMap<ClientId, PlayerSession>,
+    next_entity_id: u64,
 }
+
+#[derive(Debug)]
+struct PlayerSession {
+    entity_id: EntityId,
+    last_input_tick: u64,
+}
+
+#[derive(Debug, Default, Resource)]
+struct PendingInputs(BTreeMap<EntityId, PlayerInput>);
 
 fn main() -> Result<(), ServerError> {
     let cli = Cli::parse();
@@ -72,17 +76,15 @@ fn main() -> Result<(), ServerError> {
     app.insert_resource(transport);
     app.insert_resource(Time::<Fixed>::from_hz(SERVER_TICK_HZ as f64));
     app.init_resource::<Lobby>();
+    app.init_resource::<Simulation>();
+    app.init_resource::<PendingInputs>();
 
     app.add_systems(
-        Update,
-        (
-            handle_client_events,
-            receive_player_inputs,
-            broadcast_snapshots,
-            log_transport_errors,
-        ),
+        PreUpdate,
+        (handle_client_events, receive_player_inputs).after(RenetReceive),
     );
-    app.add_systems(FixedUpdate, simulate_players);
+    app.add_systems(Update, log_transport_errors);
+    app.add_systems(FixedUpdate, (step_world, send_snapshots).chain());
 
     info!("Server listening on udp://{}", cli.addr);
     app.run();
@@ -113,42 +115,52 @@ fn create_server_transport(
 }
 
 fn handle_client_events(
-    mut commands: Commands,
     mut server: ResMut<RenetServer>,
     mut events: MessageReader<ServerEvent>,
     mut lobby: ResMut<Lobby>,
-    players: Query<&NetworkPlayer>,
+    mut world: ResMut<Simulation>,
 ) {
     for event in events.read() {
         match event {
             ServerEvent::ClientConnected { client_id } => {
                 info!("Player {} connected", client_id);
-                let position = [0.0, 0.5, 0.0];
-                let entity = commands
-                    .spawn(NetworkPlayer {
-                        id: *client_id,
-                        position,
-                        input: PlayerInput::default(),
-                    })
-                    .id();
+                let id = EntityId(lobby.next_entity_id);
+                lobby.next_entity_id += 1;
+                world.spawn(id);
+                let position = world.players[&id].position;
 
-                for other in players.iter() {
+                server.send_message(
+                    *client_id,
+                    ServerChannel::Events,
+                    protocol::encode(&ServerMessage::LocalPlayerAssigned { id }).unwrap(),
+                );
+
+                for (&other_id, other) in &world.players {
+                    if other_id == id {
+                        continue;
+                    }
                     let msg = ServerMessage::PlayerJoined(PlayerSnapshot {
-                        id: other.id,
+                        id: other_id,
                         position: other.position,
                     });
                     server.send_message(
                         *client_id,
                         ServerChannel::Events,
-                        bincode::serialize(&msg).unwrap(),
+                        protocol::encode(&msg).unwrap(),
                     );
                 }
 
-                lobby.players.insert(*client_id, entity);
+                lobby.players.insert(
+                    *client_id,
+                    PlayerSession {
+                        entity_id: id,
+                        last_input_tick: 0,
+                    },
+                );
                 server.broadcast_message(
                     ServerChannel::Events,
-                    bincode::serialize(&ServerMessage::PlayerJoined(PlayerSnapshot {
-                        id: *client_id,
+                    protocol::encode(&ServerMessage::PlayerJoined(PlayerSnapshot {
+                        id,
                         position,
                     }))
                     .unwrap(),
@@ -156,13 +168,16 @@ fn handle_client_events(
             }
             ServerEvent::ClientDisconnected { client_id, reason } => {
                 info!("Player {} disconnected: {}", client_id, reason);
-                if let Some(entity) = lobby.players.remove(client_id) {
-                    commands.entity(entity).despawn();
+                if let Some(session) = lobby.players.remove(client_id) {
+                    world.remove(session.entity_id);
+                    server.broadcast_message(
+                        ServerChannel::Events,
+                        protocol::encode(&ServerMessage::PlayerLeft {
+                            id: session.entity_id,
+                        })
+                        .unwrap(),
+                    );
                 }
-                server.broadcast_message(
-                    ServerChannel::Events,
-                    bincode::serialize(&ServerMessage::PlayerLeft { id: *client_id }).unwrap(),
-                );
             }
         }
     }
@@ -170,15 +185,19 @@ fn handle_client_events(
 
 fn receive_player_inputs(
     mut server: ResMut<RenetServer>,
-    lobby: Res<Lobby>,
-    mut players: Query<&mut NetworkPlayer>,
+    mut lobby: ResMut<Lobby>,
+    world: Res<Simulation>,
+    mut pending: ResMut<PendingInputs>,
 ) {
-    for (&client_id, &entity) in &lobby.players {
+    for (&client_id, session) in &mut lobby.players {
         while let Some(bytes) = server.receive_message(client_id, ClientChannel::Input) {
-            match bincode::deserialize::<prima_materia_shared::ClientMessage>(&bytes) {
-                Ok(prima_materia_shared::ClientMessage::Input(input)) => {
-                    if let Ok(mut player) = players.get_mut(entity) {
-                        player.input = input;
+            match protocol::decode::<ClientMessage>(&bytes) {
+                Ok(ClientMessage::Input { tick, input }) => {
+                    if tick > session.last_input_tick
+                        && world.players.contains_key(&session.entity_id)
+                    {
+                        session.last_input_tick = tick;
+                        pending.0.insert(session.entity_id, input);
                     }
                 }
                 Err(err) => warn!("Invalid input from player {}: {}", client_id, err),
@@ -187,45 +206,31 @@ fn receive_player_inputs(
     }
 }
 
-fn simulate_players(
-    time: Res<Time<Fixed>>,
-    mut lobby: ResMut<Lobby>,
-    mut players: Query<&mut NetworkPlayer>,
-) {
-    lobby.server_tick += 1;
-    let dt = time.delta_secs();
-    for mut player in &mut players {
-        let input = player.input;
-        step_player_position(&mut player.position, input, dt);
-    }
+fn step_world(mut world: ResMut<Simulation>, mut pending: ResMut<PendingInputs>) {
+    world.step(&pending.0);
+    pending.0.clear();
 }
 
-fn broadcast_snapshots(
-    time: Res<Time>,
-    mut server: ResMut<RenetServer>,
-    mut lobby: ResMut<Lobby>,
-    players: Query<&NetworkPlayer>,
-) {
-    lobby.snapshot_accumulator += time.delta_secs();
-    let interval = 1.0 / SNAPSHOT_HZ as f32;
-    if lobby.snapshot_accumulator < interval {
+fn send_snapshots(mut server: ResMut<RenetServer>, world: Res<Simulation>) {
+    if !world.tick.is_multiple_of(SNAPSHOT_TICK_INTERVAL) {
         return;
     }
-    lobby.snapshot_accumulator %= interval;
 
+    let players = world
+        .players
+        .iter()
+        .map(|(&id, player)| PlayerSnapshot {
+            id,
+            position: player.position,
+        })
+        .collect();
     let snapshot = ServerMessage::Snapshot {
-        server_tick: lobby.server_tick,
-        players: players
-            .iter()
-            .map(|player| PlayerSnapshot {
-                id: player.id,
-                position: player.position,
-            })
-            .collect(),
+        server_tick: world.tick,
+        players,
     };
     server.broadcast_message(
         ServerChannel::Snapshot,
-        bincode::serialize(&snapshot).unwrap(),
+        protocol::encode(&snapshot).unwrap(),
     );
 }
 

@@ -1,5 +1,5 @@
 [package]
-name = "prima_materia_server"
+name = "server"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -13,9 +13,9 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-prima_materia_shared.workspace = true
+sim.workspace = true
+protocol.workspace = true
 bevy = { workspace = true, features = ["bevy_log"] }
-bevy_renet2 = { workspace = true, features = ["native_transport", "serde"] }
-bincode.workspace = true
+bevy_renet2 = { workspace = true, features = ["native_transport"] }
 clap.workspace = true
 thiserror.workspace = true
