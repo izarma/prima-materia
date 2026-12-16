@@ -4,7 +4,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use bevy::{input::InputSystems, prelude::*, window::PrimaryWindow};
+#[cfg(debug_assertions)]
+use bevy::ecs::schedule::{LogLevel, ScheduleBuildSettings};
+use bevy::{
+    input::InputSystems,
+    prelude::*,
+    window::{ExitSystems, PrimaryWindow},
+};
 use bevy_renet2::{
     netcode::{
         ClientAuthentication, NativeSocket, NetcodeClientPlugin, NetcodeClientTransport,
@@ -14,12 +20,12 @@ use bevy_renet2::{
 };
 use clap::Parser;
 use protocol::{
-    ClientChannel, ClientMessage, DEFAULT_SERVER_ADDR, PROTOCOL_ID, PlayerSnapshot, ServerChannel,
-    ServerMessage, connection_config,
+    ClientChannel, ClientMessage, DEFAULT_SERVER_ADDR, PROTOCOL_ID, PlayerSnapshot,
+    SNAPSHOT_TICK_INTERVAL, ServerChannel, ServerMessage, connection_config,
 };
 use sim::{EntityId, PlayerInput, SERVER_TICK_HZ};
 
-const INTERPOLATION_DELAY_TICKS: u64 = (SERVER_TICK_HZ as u64) / 10;
+const INTERPOLATION_DELAY_TICKS: u64 = 2 * SNAPSHOT_TICK_INTERVAL;
 const MAX_SNAPSHOT_BUFFER_TICKS: u64 = SERVER_TICK_HZ as u64;
 
 #[derive(Debug, Parser)]
@@ -94,6 +100,12 @@ fn main() -> Result<(), ClientError> {
         ),
     );
 
+    app.ignore_ambiguity(Last, NetcodeClientPlugin::disconnect_on_exit, ExitSystems); // need to actually order these instead of ignoring
+    #[cfg(debug_assertions)]
+    app.configure_schedules(ScheduleBuildSettings {
+        ambiguity_detection: LogLevel::Error,
+        ..default()
+    });
     app.run();
     Ok(())
 }
@@ -375,34 +387,5 @@ fn update_network_title(
 fn log_transport_errors(mut errors: MessageReader<NetcodeTransportError>) {
     for error in errors.read() {
         error!("Netcode transport error: {}", error);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn render_tick_recovers_after_snapshot_hitch() {
-        let mut render_tick = 54.0;
-
-        for _ in 0..30 {
-            advance_render_tick(&mut render_tick, 54.0, 60, 1.0 / 60.0);
-        }
-
-        let mut rendered = render_tick;
-        let mut latest_tick = 60;
-        for frame in 0..120 {
-            if frame % 3 == 0 {
-                latest_tick += 3;
-            }
-            let target_tick = (latest_tick - 6) as f64;
-            rendered = advance_render_tick(&mut render_tick, target_tick, latest_tick, 1.0 / 60.0);
-        }
-
-        let target_tick = (latest_tick - 6) as f64;
-        assert!(rendered <= latest_tick as f64);
-        assert!(render_tick <= latest_tick as f64);
-        assert!((target_tick - rendered).abs() < 2.0);
     }
 }

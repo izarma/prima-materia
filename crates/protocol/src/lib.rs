@@ -4,11 +4,14 @@ use bevy_renet2::prelude::{AckConfig, ChannelConfig, ConnectionConfig, SendType}
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sim::{EntityId, PlayerInput, SERVER_TICK_HZ};
 
-pub const PROTOCOL_ID: u64 = 0x5052_494D_414D_4D50;
-pub const DEFAULT_SERVER_ADDR: &str = "127.0.0.1:5000";
-pub const DEFAULT_MAX_CLIENTS: usize = 64;
-pub const SNAPSHOT_HZ: u32 = 20;
+pub const PROTOCOL_ID: u64 = 0x5052_494D_414D_4D50; // No need to update this for local testing phase (current)
+pub const DEFAULT_SERVER_ADDR: &str = "127.0.0.1:42069";
+pub const DEFAULT_MAX_CLIENTS: usize = 2048;
+pub const SNAPSHOT_HZ: u32 = 32;
 pub const SNAPSHOT_TICK_INTERVAL: u64 = (SERVER_TICK_HZ / SNAPSHOT_HZ) as u64;
+
+#[allow(clippy::manual_is_multiple_of)]
+const _: () = assert!(SERVER_TICK_HZ % SNAPSHOT_HZ == 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientChannel {

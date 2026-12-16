@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-pub const SERVER_TICK_HZ: u32 = 60;
+pub const SERVER_TICK_HZ: u32 = 128;
 pub const PLAYER_MOVE_SPEED: f32 = 6.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
@@ -49,6 +49,7 @@ impl World {
     }
 }
 
+// Maybe better to do send this over the network via bitmasks
 #[derive(Debug, Default, Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PlayerInput {

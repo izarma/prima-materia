@@ -4,6 +4,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(debug_assertions)]
+use bevy::ecs::schedule::{LogLevel, ScheduleBuildSettings};
 use bevy::{app::ScheduleRunnerPlugin, log::LogPlugin, prelude::*};
 use bevy_renet2::{
     netcode::{
@@ -59,6 +61,13 @@ struct PlayerSession {
 #[derive(Debug, Default, Resource)]
 struct PendingInputs(BTreeMap<EntityId, PlayerInput>);
 
+#[derive(Debug, SystemSet, Clone, PartialEq, Eq, Hash)]
+enum ServerSet {
+    Receive,
+    Simulate,
+    Send,
+}
+
 fn main() -> Result<(), ServerError> {
     let cli = Cli::parse();
     let (server, transport) = create_server_transport(cli.addr, cli.max_clients)?;
@@ -79,13 +88,25 @@ fn main() -> Result<(), ServerError> {
     app.init_resource::<Simulation>();
     app.init_resource::<PendingInputs>();
 
+    app.configure_sets(
+        FixedUpdate,
+        (ServerSet::Receive, ServerSet::Simulate, ServerSet::Send).chain(),
+    );
+
+    app.add_systems(PreUpdate, handle_client_events.after(RenetReceive));
     app.add_systems(
-        PreUpdate,
-        (handle_client_events, receive_player_inputs).after(RenetReceive),
+        FixedUpdate,
+        receive_player_inputs.in_set(ServerSet::Receive),
     );
     app.add_systems(Update, log_transport_errors);
-    app.add_systems(FixedUpdate, (step_world, send_snapshots).chain());
+    app.add_systems(FixedUpdate, step_world.in_set(ServerSet::Simulate));
+    app.add_systems(FixedUpdate, send_snapshots.in_set(ServerSet::Send));
 
+    #[cfg(debug_assertions)]
+    app.configure_schedules(ScheduleBuildSettings {
+        ambiguity_detection: LogLevel::Error,
+        ..default()
+    });
     info!("Server listening on udp://{}", cli.addr);
     app.run();
     Ok(())
