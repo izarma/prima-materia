@@ -175,6 +175,7 @@ fn gather_input(keys: Res<ButtonInput<KeyCode>>, mut input: ResMut<LocalInput>) 
         down: keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown),
         left: keys.pressed(KeyCode::KeyA) || keys.pressed(KeyCode::ArrowLeft),
         right: keys.pressed(KeyCode::KeyD) || keys.pressed(KeyCode::ArrowRight),
+        run: keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight),
     };
 }
 

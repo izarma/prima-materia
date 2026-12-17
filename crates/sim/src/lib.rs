@@ -57,6 +57,7 @@ pub struct PlayerInput {
     pub down: bool,
     pub left: bool,
     pub right: bool,
+    pub run: bool,
 }
 
 impl PlayerInput {
@@ -75,8 +76,9 @@ impl PlayerInput {
 
 pub fn step_player_position(position: &mut [f32; 3], input: PlayerInput, dt: f32) {
     let [x, z] = input.move_axis();
-    position[0] += x * PLAYER_MOVE_SPEED * dt;
-    position[2] += z * PLAYER_MOVE_SPEED * dt;
+    let speed = PLAYER_MOVE_SPEED * if input.run { 2.0 } else { 1.0 };
+    position[0] += x * speed * dt;
+    position[2] += z * speed * dt;
 }
 
 #[cfg(test)]
