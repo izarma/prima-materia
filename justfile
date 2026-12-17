@@ -2,7 +2,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 # Default listen address used by both `server` and `client`.
 server_addr := "127.0.0.1:42069"
-max_clients := "2048"
+max_clients := "1024"
 
 # Local network impairment defaults (applied to loopback).
 net_iface := "lo"
