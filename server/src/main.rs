@@ -19,6 +19,7 @@ use protocol::{
     Action, ActionReceiver, ClientChannel, ClientMessage, DEFAULT_MAX_CLIENTS, DEFAULT_SERVER_ADDR,
     MAX_INPUT_BYTES, MAX_INPUT_MESSAGES_PER_TICK, MAX_PENDING_ACTIONS, PROTOCOL_ID, PlayerSnapshot,
     SNAPSHOT_TICK_INTERVAL, STALE_INPUT_TICKS, ServerChannel, ServerMessage, connection_config,
+    validate_input_packet,
 };
 use sim::{EntityId, PlayerInput, SERVER_TICK_HZ};
 
@@ -59,6 +60,7 @@ struct PlayerSession {
     last_input_seq: u64,
     actions: ActionReceiver,
     idle_ticks: u32,
+    rejected_packets: u64,
 }
 
 #[derive(Debug, Default, Resource)]
@@ -185,6 +187,7 @@ fn handle_client_events(
                         last_input_seq: 0,
                         actions: ActionReceiver::default(),
                         idle_ticks: 0,
+                        rejected_packets: 0,
                     },
                 );
                 server.broadcast_message(
@@ -233,31 +236,14 @@ fn receive_player_inputs(
             }
 
             match protocol::decode::<ClientMessage>(&bytes) {
-                Ok(ClientMessage::Input {
-                    seq,
-                    input,
-                    actions,
-                }) => {
-                    if actions.len() > MAX_PENDING_ACTIONS {
-                        continue;
-                    }
-
-                    let newest_seq = session.last_input_seq.max(seq);
-                    let accepted = session.actions.accept(&actions, newest_seq);
-                    pending_actions.0.extend(
-                        accepted
-                            .into_iter()
-                            .map(|action| (session.entity_id, action)),
-                    );
-
-                    if seq > session.last_input_seq
-                        && world.players.contains_key(&session.entity_id)
-                    {
-                        session.last_input_seq = seq;
-                        session.idle_ticks = 0;
-                        pending.0.insert(session.entity_id, input);
-                    }
-                }
+                Ok(message) => process_player_input(
+                    session,
+                    world.tick,
+                    world.players.contains_key(&session.entity_id),
+                    message,
+                    &mut pending.0,
+                    &mut pending_actions.0,
+                ),
                 Err(err) => warn!("Invalid input from player {}: {}", client_id, err),
             }
         }
@@ -273,6 +259,59 @@ fn receive_player_inputs(
                 },
             );
         }
+    }
+}
+
+fn process_player_input(
+    session: &mut PlayerSession,
+    world_tick: u64,
+    entity_exists: bool,
+    message: ClientMessage,
+    pending: &mut BTreeMap<EntityId, PlayerInput>,
+    pending_actions: &mut Vec<(EntityId, Action)>,
+) {
+    let ClientMessage::Input {
+        seq,
+        input,
+        actions,
+    } = message;
+    if actions.len() > MAX_PENDING_ACTIONS {
+        session.rejected_packets = session.rejected_packets.saturating_add(1);
+        debug!(
+            "Rejected input from player {}: action_count={} rejected_packets={}",
+            session.entity_id.0,
+            actions.len(),
+            session.rejected_packets
+        );
+        return;
+    }
+    if let Err(reason) = validate_input_packet(
+        seq,
+        session.last_input_seq,
+        session.idle_ticks,
+        world_tick,
+        &actions,
+    ) {
+        session.rejected_packets = session.rejected_packets.saturating_add(1);
+        debug!(
+            "Rejected input from player {}: reason={:?} rejected_packets={}",
+            session.entity_id.0, reason, session.rejected_packets
+        );
+        return;
+    }
+
+    let newest_seq = session.last_input_seq.max(seq);
+    let accepted = session.actions.accept(&actions, newest_seq);
+    pending_actions.extend(
+        accepted
+            .into_iter()
+            .map(|action| (session.entity_id, action)),
+    );
+
+    if seq > session.last_input_seq && entity_exists {
+        session.last_input_seq = seq;
+        session.idle_ticks = 0;
+        pending.insert(session.entity_id, input);
     }
 }
 
@@ -337,5 +376,80 @@ fn send_snapshots(mut server: ResMut<RenetServer>, world: Res<Simulation>, lobby
 fn log_transport_errors(mut errors: MessageReader<NetcodeTransportError>) {
     for error in errors.read() {
         error!("Netcode transport error: {}", error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn action(id: u32, seq: u64) -> Action {
+        Action {
+            id,
+            seq,
+            view_tick: 0,
+            slot: 0,
+            aim: None,
+        }
+    }
+
+    fn input(seq: u64, actions: Vec<Action>) -> ClientMessage {
+        ClientMessage::Input {
+            seq,
+            input: PlayerInput::default(),
+            actions,
+        }
+    }
+
+    #[test]
+    fn rejected_packet_preserves_state_and_the_next_good_packet_works() {
+        let mut session = PlayerSession {
+            entity_id: EntityId(1),
+            last_input_seq: 0,
+            actions: ActionReceiver::default(),
+            idle_ticks: 0,
+            rejected_packets: 0,
+        };
+        let mut pending = BTreeMap::new();
+        let mut pending_actions = Vec::new();
+        process_player_input(
+            &mut session,
+            100,
+            true,
+            input(100, vec![action(1, 100)]),
+            &mut pending,
+            &mut pending_actions,
+        );
+        pending.clear();
+        pending_actions.clear();
+
+        let mut invalid_action = action(2, 101);
+        invalid_action.seq = u64::MAX;
+        process_player_input(
+            &mut session,
+            100,
+            true,
+            input(101, vec![invalid_action]),
+            &mut pending,
+            &mut pending_actions,
+        );
+
+        assert_eq!(session.last_input_seq, 100);
+        assert_eq!(session.actions.last_id(), 1);
+        assert_eq!(session.rejected_packets, 1);
+        assert!(pending.is_empty());
+        assert!(pending_actions.is_empty());
+
+        process_player_input(
+            &mut session,
+            101,
+            true,
+            input(101, vec![action(2, 101)]),
+            &mut pending,
+            &mut pending_actions,
+        );
+        assert_eq!(session.last_input_seq, 101);
+        assert_eq!(session.actions.last_id(), 2);
+        assert_eq!(pending_actions, vec![(EntityId(1), action(2, 101))]);
     }
 }

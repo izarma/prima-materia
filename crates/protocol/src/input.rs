@@ -1,12 +1,51 @@
 use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
+use sim::SERVER_TICK_HZ;
 
+pub const ACTION_SLOT_COUNT: u8 = 7;
+pub const MAX_SEQ_LEAD: u32 = 30 * SERVER_TICK_HZ;
 pub const MAX_PENDING_ACTIONS: usize = 32;
 pub const MAX_ACTION_RETRY_TICKS: u64 = 32;
 pub const STALE_INPUT_TICKS: u32 = 32;
 pub const MAX_INPUT_MESSAGES_PER_TICK: usize = 64;
 pub const MAX_INPUT_BYTES: usize = 1200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputRejection {
+    SeqTooFarAhead,
+    ActionSeqFromFuture,
+    InvalidActionSlot,
+    ActionViewTickFromFuture,
+}
+
+pub fn validate_input_packet(
+    seq: u64,
+    last_input_seq: u64,
+    idle_ticks: u32,
+    world_tick: u64,
+    actions: &[Action],
+) -> Result<(), InputRejection> {
+    let max_seq = last_input_seq
+        .saturating_add(u64::from(idle_ticks))
+        .saturating_add(u64::from(MAX_SEQ_LEAD));
+    if seq > max_seq {
+        return Err(InputRejection::SeqTooFarAhead);
+    }
+    if actions.iter().any(|action| action.seq > seq) {
+        return Err(InputRejection::ActionSeqFromFuture);
+    }
+    if actions
+        .iter()
+        .any(|action| action.slot >= ACTION_SLOT_COUNT)
+    {
+        return Err(InputRejection::InvalidActionSlot);
+    }
+    if actions.iter().any(|action| action.view_tick > world_tick) {
+        return Err(InputRejection::ActionViewTickFromFuture);
+    }
+    Ok(())
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Look {
@@ -126,6 +165,53 @@ mod tests {
             input: PlayerInput::default(),
             actions: sender.pending().iter().copied().collect(),
         }
+    }
+
+    #[test]
+    fn packet_validation_rejects_excessive_sequence_lead() {
+        assert_eq!(
+            validate_input_packet(u64::MAX, 0, 0, 0, &[]),
+            Err(InputRejection::SeqTooFarAhead)
+        );
+    }
+
+    #[test]
+    fn packet_validation_rejects_actions_from_the_future() {
+        let mut future_seq = action(1, 1);
+        future_seq.seq = u64::MAX;
+        assert_eq!(
+            validate_input_packet(1, 0, 0, 0, &[future_seq]),
+            Err(InputRejection::ActionSeqFromFuture)
+        );
+
+        let mut future_view = action(1, 1);
+        future_view.view_tick = 2;
+        assert_eq!(
+            validate_input_packet(1, 0, 0, 1, &[future_view]),
+            Err(InputRejection::ActionViewTickFromFuture)
+        );
+    }
+
+    #[test]
+    fn packet_validation_rejects_unknown_action_slots() {
+        let mut invalid_slot = action(1, 1);
+        invalid_slot.slot = ACTION_SLOT_COUNT;
+        assert_eq!(
+            validate_input_packet(1, 0, 0, 0, &[invalid_slot]),
+            Err(InputRejection::InvalidActionSlot)
+        );
+    }
+
+    #[test]
+    fn packet_validation_accepts_a_ten_second_receive_gap() {
+        let last_input_seq = 1_000;
+        let idle_ticks = 10 * SERVER_TICK_HZ;
+        let seq = last_input_seq + u64::from(idle_ticks);
+
+        assert_eq!(
+            validate_input_packet(seq, last_input_seq, idle_ticks, seq, &[]),
+            Ok(())
+        );
     }
 
     #[test]

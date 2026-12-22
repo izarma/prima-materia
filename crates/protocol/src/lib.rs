@@ -7,8 +7,9 @@ use sim::{EntityId, PlayerInput, SERVER_TICK_HZ};
 mod input;
 
 pub use input::{
-    Action, ActionReceiver, ActionSender, Look, MAX_ACTION_RETRY_TICKS, MAX_INPUT_BYTES,
-    MAX_INPUT_MESSAGES_PER_TICK, MAX_PENDING_ACTIONS, STALE_INPUT_TICKS,
+    ACTION_SLOT_COUNT, Action, ActionReceiver, ActionSender, InputRejection, Look,
+    MAX_ACTION_RETRY_TICKS, MAX_INPUT_BYTES, MAX_INPUT_MESSAGES_PER_TICK, MAX_PENDING_ACTIONS,
+    MAX_SEQ_LEAD, STALE_INPUT_TICKS, validate_input_packet,
 };
 
 pub const PROTOCOL_ID: u64 = 0x5052_494D_414D_4D50; // No need to update this for local testing phase (current)
