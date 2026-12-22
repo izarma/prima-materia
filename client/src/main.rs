@@ -70,8 +70,6 @@ struct LatchedAction {
 struct ClientActions {
     sender: ActionSender,
     latched: Vec<LatchedAction>,
-    last_action_ack: u32,
-    last_input_ack: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -377,15 +375,8 @@ fn receive_server_messages(
                     }
                 }
             }
-            Ok(ServerMessage::InputAck {
-                last_action_id,
-                last_input_seq,
-            }) => {
-                if last_action_id > actions.last_action_ack {
-                    actions.last_action_ack = last_action_id;
-                    actions.sender.ack(last_action_id);
-                }
-                actions.last_input_ack = actions.last_input_ack.max(last_input_seq);
+            Ok(ServerMessage::InputAck { last_action_id, .. }) => {
+                actions.sender.ack(last_action_id);
             }
             Ok(_) => {}
             Err(err) => warn!("Invalid server snapshot message: {}", err),

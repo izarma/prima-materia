@@ -339,7 +339,7 @@ fn step_world(
     pending.0.clear();
 
     let apply_tick = world.tick;
-    // TODO: When actions interact, order them by apply tick then entity id; HashMap iteration is arbitrary.
+    actions.0.sort_by_key(|(entity_id, _)| *entity_id);
     for (entity_id, action) in actions.0.drain(..) {
         debug!(
             "Action entity={} id={} slot={} apply_tick={} view_tick={} apply_view_delta={}",

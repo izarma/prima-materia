@@ -58,6 +58,8 @@ pub struct Look {
 pub struct Action {
     pub id: u32,
     pub seq: u64,
+    /// Rendered (interpolated) tick at press time, or 0 before the first snapshot.
+    /// This is intent-capture context, not an RTT measurement.
     pub view_tick: u64,
     pub slot: u8,
     pub aim: Option<Look>,
@@ -111,6 +113,10 @@ impl ActionSender {
     }
 }
 
+/// Receives one server session's contiguous action stream.
+///
+/// A new server session requires a new `ActionSender`. The client has no reconnect
+/// path today; adding one must reset both `ClientActions` and `LocalInput`.
 #[derive(Debug, Default, Clone)]
 pub struct ActionReceiver {
     last_id: u32,
