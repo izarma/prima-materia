@@ -1,0 +1,245 @@
+use std::collections::VecDeque;
+
+use serde::{Deserialize, Serialize};
+
+pub const MAX_PENDING_ACTIONS: usize = 32;
+pub const MAX_ACTION_RETRY_TICKS: u64 = 32;
+pub const STALE_INPUT_TICKS: u32 = 32;
+pub const MAX_INPUT_MESSAGES_PER_TICK: usize = 64;
+pub const MAX_INPUT_BYTES: usize = 1200;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Look {
+    pub yaw: u16,
+    pub pitch: i16,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Action {
+    pub id: u32,
+    pub seq: u64,
+    pub view_tick: u64,
+    pub slot: u8,
+    pub aim: Option<Look>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActionSender {
+    next_id: u32,
+    pending: VecDeque<Action>,
+}
+
+impl Default for ActionSender {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            pending: VecDeque::new(),
+        }
+    }
+}
+
+impl ActionSender {
+    pub fn push(&mut self, seq: u64, view_tick: u64, slot: u8, aim: Option<Look>) -> bool {
+        if self.pending.len() >= MAX_PENDING_ACTIONS || self.next_id == u32::MAX {
+            return false;
+        }
+
+        let id = self.next_id;
+        self.next_id += 1;
+        self.pending.push_back(Action {
+            id,
+            seq,
+            view_tick,
+            slot,
+            aim,
+        });
+        true
+    }
+
+    pub fn ack(&mut self, last_action_id: u32) {
+        while self
+            .pending
+            .front()
+            .is_some_and(|action| action.id <= last_action_id)
+        {
+            self.pending.pop_front();
+        }
+    }
+
+    pub fn pending(&self) -> &VecDeque<Action> {
+        &self.pending
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ActionReceiver {
+    last_id: u32,
+}
+
+impl ActionReceiver {
+    pub fn accept(&mut self, actions: &[Action], newest_seq: u64) -> Vec<Action> {
+        let mut accepted = Vec::new();
+        for action in actions {
+            if action.id <= self.last_id {
+                continue;
+            }
+            if Some(action.id) != self.last_id.checked_add(1) {
+                break;
+            }
+            self.last_id = action.id;
+            let age = newest_seq.saturating_sub(action.seq);
+            if age <= MAX_ACTION_RETRY_TICKS {
+                accepted.push(*action);
+            }
+        }
+        accepted
+    }
+
+    pub const fn last_id(&self) -> u32 {
+        self.last_id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sim::PlayerInput;
+
+    use super::*;
+    use crate::{ClientMessage, decode, encode};
+
+    fn action(id: u32, seq: u64) -> Action {
+        Action {
+            id,
+            seq,
+            view_tick: 0,
+            slot: 3,
+            aim: Some(Look {
+                yaw: 16384,
+                pitch: -12000,
+            }),
+        }
+    }
+
+    fn input(sender: &ActionSender, seq: u64) -> ClientMessage {
+        ClientMessage::Input {
+            seq,
+            input: PlayerInput::default(),
+            actions: sender.pending().iter().copied().collect(),
+        }
+    }
+
+    #[test]
+    fn loss_bursts_shorter_than_retry_window_deliver_once_in_order() {
+        let mut sender = ActionSender::default();
+        let mut receiver = ActionReceiver::default();
+        let mut newest_seq = 0;
+        let mut delivered = Vec::new();
+
+        for seq in 1..=20 {
+            if matches!(seq, 1 | 8 | 15) {
+                assert!(sender.push(seq, 100, u8::try_from(seq).unwrap(), None));
+            }
+            if (1..=4).contains(&seq) || (9..=12).contains(&seq) {
+                continue;
+            }
+
+            let bytes = encode(&input(&sender, seq)).unwrap();
+            let ClientMessage::Input { actions, .. } = decode(&bytes).unwrap();
+            newest_seq = newest_seq.max(seq);
+            delivered.extend(receiver.accept(&actions, newest_seq));
+            if seq % 5 == 0 {
+                sender.ack(receiver.last_id());
+            }
+        }
+
+        let ids: Vec<u32> = delivered.iter().map(|action| action.id).collect();
+        assert_eq!(ids, [1, 2, 3]);
+        assert_eq!(receiver.last_id(), 3);
+    }
+
+    #[test]
+    fn first_action_after_idle_is_accepted() {
+        let mut receiver = ActionReceiver::default();
+        let accepted = receiver.accept(&[action(1, 10_001)], 10_001);
+
+        assert_eq!(accepted, [action(1, 10_001)]);
+        assert_eq!(receiver.last_id(), 1);
+    }
+
+    #[test]
+    fn duplicated_and_reordered_messages_never_deliver_twice() {
+        let mut receiver = ActionReceiver::default();
+        let first = vec![action(1, 1)];
+        let second = vec![action(1, 1), action(2, 2)];
+
+        let accepted = receiver.accept(&second, 2);
+        assert_eq!(accepted, second);
+        assert!(receiver.accept(&first, 2).is_empty());
+        assert!(receiver.accept(&second, 2).is_empty());
+        assert_eq!(receiver.last_id(), 2);
+    }
+
+    #[test]
+    fn retry_boundary_and_expired_head_advance_the_ack() {
+        let mut boundary_receiver = ActionReceiver::default();
+        let accepted = boundary_receiver.accept(&[action(1, 1)], 33);
+        assert_eq!(accepted, [action(1, 1)]);
+
+        let mut receiver = ActionReceiver::default();
+        let accepted = receiver.accept(&[action(1, 1), action(2, 34)], 34);
+        assert_eq!(accepted, [action(2, 34)]);
+        assert_eq!(receiver.last_id(), 2);
+        assert!(receiver.accept(&[action(2, 34)], 34).is_empty());
+    }
+
+    #[test]
+    fn a_gap_waits_for_the_missing_action() {
+        let mut receiver = ActionReceiver::default();
+        let gapped = vec![action(1, 1), action(3, 3), action(4, 4)];
+        assert_eq!(receiver.accept(&gapped, 4), [action(1, 1)]);
+        assert_eq!(receiver.last_id(), 1);
+
+        let resent = vec![action(2, 2), action(3, 3), action(4, 4)];
+        assert_eq!(receiver.accept(&resent, 4), resent);
+        assert_eq!(receiver.last_id(), 4);
+    }
+
+    #[test]
+    fn full_queue_rejects_without_consuming_an_id() {
+        let mut sender = ActionSender::default();
+        for seq in 1..=32_u64 {
+            assert!(sender.push(seq, 0, 0, None));
+        }
+        assert!(!sender.push(33, 0, 0, None));
+
+        sender.ack(1);
+        assert!(sender.push(34, 0, 0, None));
+        let ids: Vec<u32> = sender.pending().iter().map(|action| action.id).collect();
+        assert_eq!(ids, (2..=33).collect::<Vec<_>>());
+
+        sender.next_id = u32::MAX;
+        sender.ack(u32::MAX);
+        assert!(!sender.push(35, 0, 0, None));
+        assert_eq!(sender.next_id, u32::MAX);
+        assert!(sender.pending().is_empty());
+    }
+
+    #[test]
+    fn a_lost_ack_is_repaired_by_the_next_ack() {
+        let mut sender = ActionSender::default();
+        let mut receiver = ActionReceiver::default();
+        assert!(sender.push(1, 0, 0, None));
+        assert!(sender.push(2, 0, 1, None));
+        assert_eq!(receiver.accept(&[action(1, 1), action(2, 2)], 2).len(), 2);
+
+        assert!(sender.push(3, 0, 2, None));
+        let ClientMessage::Input { actions, .. } = input(&sender, 3);
+        let third = actions[2];
+        assert_eq!(receiver.accept(&actions, 3), [third]);
+        sender.ack(receiver.last_id());
+        assert!(sender.pending().is_empty());
+
+        sender.ack(1);
+        assert!(sender.pending().is_empty());
+    }
+}

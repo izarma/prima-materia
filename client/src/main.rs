@@ -20,10 +20,10 @@ use bevy_renet2::{
 };
 use clap::Parser;
 use protocol::{
-    ClientChannel, ClientMessage, DEFAULT_SERVER_ADDR, PROTOCOL_ID, PlayerSnapshot,
-    SNAPSHOT_TICK_INTERVAL, ServerChannel, ServerMessage, connection_config,
+    ActionSender, ClientChannel, ClientMessage, DEFAULT_SERVER_ADDR, Look, PROTOCOL_ID,
+    PlayerSnapshot, SNAPSHOT_TICK_INTERVAL, ServerChannel, ServerMessage, connection_config,
 };
-use sim::{EntityId, PlayerInput, SERVER_TICK_HZ};
+use sim::{EntityId, PlayerInput, SERVER_TICK_HZ, button};
 
 const INTERPOLATION_DELAY_TICKS: u64 = 2 * SNAPSHOT_TICK_INTERVAL;
 const MAX_SNAPSHOT_BUFFER_TICKS: u64 = SERVER_TICK_HZ as u64;
@@ -56,8 +56,76 @@ struct PlayerMap(HashMap<EntityId, Entity>);
 #[derive(Debug, Default, Resource)]
 struct LocalInput {
     state: PlayerInput,
-    next_tick: u64,
+    next_seq: u64,
 }
+
+#[derive(Debug, Clone, Copy)]
+struct LatchedAction {
+    view_tick: u64,
+    slot: u8,
+    aim: Option<Look>,
+}
+
+#[derive(Debug, Default, Resource)]
+struct ClientActions {
+    sender: ActionSender,
+    latched: Vec<LatchedAction>,
+    last_action_ack: u32,
+    last_input_ack: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActionBinding {
+    key: KeyCode,
+    slot: u8,
+    aimed: bool,
+}
+
+const ACTION_KEYMAP: [ActionBinding; 8] = [
+    ActionBinding {
+        key: KeyCode::ShiftLeft,
+        slot: 0,
+        aimed: false,
+    },
+    ActionBinding {
+        key: KeyCode::ShiftRight,
+        slot: 0,
+        aimed: false,
+    },
+    ActionBinding {
+        key: KeyCode::Space,
+        slot: 1,
+        aimed: false,
+    },
+    ActionBinding {
+        key: KeyCode::KeyF,
+        slot: 2,
+        aimed: false,
+    },
+    ActionBinding {
+        key: KeyCode::Digit1,
+        slot: 3,
+        aimed: true,
+    },
+    ActionBinding {
+        key: KeyCode::Digit2,
+        slot: 4,
+        aimed: true,
+    },
+    ActionBinding {
+        key: KeyCode::Digit3,
+        slot: 5,
+        aimed: true,
+    },
+    ActionBinding {
+        key: KeyCode::Tab,
+        slot: 6,
+        aimed: false,
+    },
+];
+
+const CAMERA_YAW: f32 = 0.0;
+const CAMERA_PITCH: f32 = -0.73;
 
 #[derive(Debug, Default, Resource)]
 struct SnapshotBuffer {
@@ -80,14 +148,16 @@ fn main() -> Result<(), ClientError> {
     app.init_resource::<SnapshotBuffer>();
     app.init_resource::<PlayerMap>();
     app.init_resource::<LocalInput>();
+    app.init_resource::<ClientActions>();
 
     app.add_systems(Startup, setup_scene);
     app.add_systems(
         PreUpdate,
         (
-            gather_input.after(InputSystems),
             receive_server_messages.after(RenetReceive),
+            gather_input.after(InputSystems),
         )
+            .chain()
             .run_if(client_connected),
     );
     app.add_systems(FixedUpdate, send_input.run_if(client_connected));
@@ -169,21 +239,81 @@ fn setup_scene(
     ));
 }
 
-fn gather_input(keys: Res<ButtonInput<KeyCode>>, mut input: ResMut<LocalInput>) {
-    input.state = PlayerInput {
-        up: keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp),
-        down: keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown),
-        left: keys.pressed(KeyCode::KeyA) || keys.pressed(KeyCode::ArrowLeft),
-        right: keys.pressed(KeyCode::KeyD) || keys.pressed(KeyCode::ArrowRight),
-        run: keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight),
-    };
+fn quantize_yaw(rad: f32) -> u16 {
+    ((rad.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU * 65536.0).round() as u32)
+        as u16
 }
 
-fn send_input(mut input: ResMut<LocalInput>, mut client: ResMut<RenetClient>) {
-    input.next_tick += 1;
+fn quantize_pitch(pitch: f32) -> i16 {
+    (pitch.to_degrees().clamp(-90.0, 90.0) / 90.0 * 32767.0).round() as i16
+}
+
+fn current_camera_look() -> Look {
+    Look {
+        yaw: quantize_yaw(CAMERA_YAW),
+        pitch: quantize_pitch(CAMERA_PITCH),
+    }
+}
+
+fn gather_input(
+    keys: Res<ButtonInput<KeyCode>>,
+    buffer: Res<SnapshotBuffer>,
+    mut input: ResMut<LocalInput>,
+    mut actions: ResMut<ClientActions>,
+) {
+    let mut buttons = 0;
+    if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
+        buttons |= button::UP;
+    }
+    if keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown) {
+        buttons |= button::DOWN;
+    }
+    if keys.pressed(KeyCode::KeyA) || keys.pressed(KeyCode::ArrowLeft) {
+        buttons |= button::LEFT;
+    }
+    if keys.pressed(KeyCode::KeyD) || keys.pressed(KeyCode::ArrowRight) {
+        buttons |= button::RIGHT;
+    }
+    if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
+        buttons |= button::RUN;
+    }
+
+    let look = current_camera_look();
+    input.state = PlayerInput {
+        buttons,
+        yaw: look.yaw,
+    };
+
+    let view_tick = buffer.render_tick.unwrap_or(0.0) as u64;
+    for binding in &ACTION_KEYMAP {
+        if keys.just_pressed(binding.key) {
+            actions.latched.push(LatchedAction {
+                view_tick,
+                slot: binding.slot,
+                aim: binding.aimed.then_some(look),
+            });
+        }
+    }
+}
+
+fn send_input(
+    mut input: ResMut<LocalInput>,
+    mut actions: ResMut<ClientActions>,
+    mut client: ResMut<RenetClient>,
+) {
+    input.next_seq += 1;
+    let seq = input.next_seq;
+    let ClientActions {
+        sender, latched, ..
+    } = &mut *actions;
+    for action in latched.drain(..) {
+        sender.push(seq, action.view_tick, action.slot, action.aim);
+    }
+
     let message = ClientMessage::Input {
-        tick: input.next_tick,
+        seq,
         input: input.state,
+        actions: sender.pending().iter().copied().collect(),
     };
     client.send_message(ClientChannel::Input, protocol::encode(&message).unwrap());
 }
@@ -193,6 +323,7 @@ fn receive_server_messages(
     mut client: ResMut<RenetClient>,
     mut player_map: ResMut<PlayerMap>,
     mut buffer: ResMut<SnapshotBuffer>,
+    mut actions: ResMut<ClientActions>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
@@ -223,25 +354,36 @@ fn receive_server_messages(
     }
 
     while let Some(bytes) = client.receive_message(ServerChannel::Snapshot) {
-        let Ok(ServerMessage::Snapshot {
-            server_tick,
-            players,
-            ..
-        }) = protocol::decode::<ServerMessage>(&bytes)
-        else {
-            continue;
-        };
-        buffer.snapshots.insert(server_tick, players);
-        if let Some((&newest_tick, _)) = buffer.snapshots.last_key_value() {
-            while let Some((&oldest_tick, _)) = buffer.snapshots.first_key_value() {
-                if buffer.snapshots.len() > 1
-                    && newest_tick.saturating_sub(oldest_tick) > MAX_SNAPSHOT_BUFFER_TICKS
-                {
-                    buffer.snapshots.pop_first();
-                } else {
-                    break;
+        match protocol::decode::<ServerMessage>(&bytes) {
+            Ok(ServerMessage::Snapshot {
+                server_tick,
+                players,
+            }) => {
+                buffer.snapshots.insert(server_tick, players);
+                if let Some((&newest_tick, _)) = buffer.snapshots.last_key_value() {
+                    while let Some((&oldest_tick, _)) = buffer.snapshots.first_key_value() {
+                        if buffer.snapshots.len() > 1
+                            && newest_tick.saturating_sub(oldest_tick) > MAX_SNAPSHOT_BUFFER_TICKS
+                        {
+                            buffer.snapshots.pop_first();
+                        } else {
+                            break;
+                        }
+                    }
                 }
             }
+            Ok(ServerMessage::InputAck {
+                last_action_id,
+                last_input_seq,
+            }) => {
+                if last_action_id > actions.last_action_ack {
+                    actions.last_action_ack = last_action_id;
+                    actions.sender.ack(last_action_id);
+                }
+                actions.last_input_ack = actions.last_input_ack.max(last_input_seq);
+            }
+            Ok(_) => {}
+            Err(err) => warn!("Invalid server snapshot message: {}", err),
         }
     }
 }

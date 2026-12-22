@@ -16,8 +16,9 @@ use bevy_renet2::{
 };
 use clap::Parser;
 use protocol::{
-    ClientChannel, ClientMessage, DEFAULT_MAX_CLIENTS, DEFAULT_SERVER_ADDR, PROTOCOL_ID,
-    PlayerSnapshot, SNAPSHOT_TICK_INTERVAL, ServerChannel, ServerMessage, connection_config,
+    Action, ActionReceiver, ClientChannel, ClientMessage, DEFAULT_MAX_CLIENTS, DEFAULT_SERVER_ADDR,
+    MAX_INPUT_BYTES, MAX_INPUT_MESSAGES_PER_TICK, MAX_PENDING_ACTIONS, PROTOCOL_ID, PlayerSnapshot,
+    SNAPSHOT_TICK_INTERVAL, STALE_INPUT_TICKS, ServerChannel, ServerMessage, connection_config,
 };
 use sim::{EntityId, PlayerInput, SERVER_TICK_HZ};
 
@@ -55,11 +56,16 @@ struct Lobby {
 #[derive(Debug)]
 struct PlayerSession {
     entity_id: EntityId,
-    last_input_tick: u64,
+    last_input_seq: u64,
+    actions: ActionReceiver,
+    idle_ticks: u32,
 }
 
 #[derive(Debug, Default, Resource)]
 struct PendingInputs(BTreeMap<EntityId, PlayerInput>);
+
+#[derive(Debug, Default, Resource)]
+struct PendingActions(Vec<(EntityId, Action)>);
 
 #[derive(Debug, SystemSet, Clone, PartialEq, Eq, Hash)]
 enum ServerSet {
@@ -87,6 +93,7 @@ fn main() -> Result<(), ServerError> {
     app.init_resource::<Lobby>();
     app.init_resource::<Simulation>();
     app.init_resource::<PendingInputs>();
+    app.init_resource::<PendingActions>();
 
     app.configure_sets(
         FixedUpdate,
@@ -175,7 +182,9 @@ fn handle_client_events(
                     *client_id,
                     PlayerSession {
                         entity_id: id,
-                        last_input_tick: 0,
+                        last_input_seq: 0,
+                        actions: ActionReceiver::default(),
+                        idle_ticks: 0,
                     },
                 );
                 server.broadcast_message(
@@ -209,30 +218,88 @@ fn receive_player_inputs(
     mut lobby: ResMut<Lobby>,
     world: Res<Simulation>,
     mut pending: ResMut<PendingInputs>,
+    mut pending_actions: ResMut<PendingActions>,
 ) {
     for (&client_id, session) in &mut lobby.players {
+        session.idle_ticks = session.idle_ticks.saturating_add(1);
+        let mut decoded_messages = 0;
         while let Some(bytes) = server.receive_message(client_id, ClientChannel::Input) {
+            if decoded_messages == MAX_INPUT_MESSAGES_PER_TICK {
+                continue;
+            }
+            decoded_messages += 1;
+            if bytes.len() > MAX_INPUT_BYTES {
+                continue;
+            }
+
             match protocol::decode::<ClientMessage>(&bytes) {
-                Ok(ClientMessage::Input { tick, input }) => {
-                    if tick > session.last_input_tick
+                Ok(ClientMessage::Input {
+                    seq,
+                    input,
+                    actions,
+                }) => {
+                    if actions.len() > MAX_PENDING_ACTIONS {
+                        continue;
+                    }
+
+                    let newest_seq = session.last_input_seq.max(seq);
+                    let accepted = session.actions.accept(&actions, newest_seq);
+                    pending_actions.0.extend(
+                        accepted
+                            .into_iter()
+                            .map(|action| (session.entity_id, action)),
+                    );
+
+                    if seq > session.last_input_seq
                         && world.players.contains_key(&session.entity_id)
                     {
-                        session.last_input_tick = tick;
+                        session.last_input_seq = seq;
+                        session.idle_ticks = 0;
                         pending.0.insert(session.entity_id, input);
                     }
                 }
                 Err(err) => warn!("Invalid input from player {}: {}", client_id, err),
             }
         }
+
+        if session.idle_ticks >= STALE_INPUT_TICKS
+            && let Some(player) = world.players.get(&session.entity_id)
+        {
+            pending.0.insert(
+                session.entity_id,
+                PlayerInput {
+                    buttons: 0,
+                    yaw: player.input.yaw,
+                },
+            );
+        }
     }
 }
 
-fn step_world(mut world: ResMut<Simulation>, mut pending: ResMut<PendingInputs>) {
+fn step_world(
+    mut world: ResMut<Simulation>,
+    mut pending: ResMut<PendingInputs>,
+    mut actions: ResMut<PendingActions>,
+) {
     world.step(&pending.0);
     pending.0.clear();
+
+    let apply_tick = world.tick;
+    // TODO: When actions interact, order them by apply tick then entity id; HashMap iteration is arbitrary.
+    for (entity_id, action) in actions.0.drain(..) {
+        info!(
+            "Action entity={} id={} slot={} apply_tick={} view_tick={} apply_view_delta={}",
+            entity_id.0,
+            action.id,
+            action.slot,
+            apply_tick,
+            action.view_tick,
+            apply_tick.saturating_sub(action.view_tick)
+        );
+    }
 }
 
-fn send_snapshots(mut server: ResMut<RenetServer>, world: Res<Simulation>) {
+fn send_snapshots(mut server: ResMut<RenetServer>, world: Res<Simulation>, lobby: Res<Lobby>) {
     if !world.tick.is_multiple_of(SNAPSHOT_TICK_INTERVAL) {
         return;
     }
@@ -253,6 +320,18 @@ fn send_snapshots(mut server: ResMut<RenetServer>, world: Res<Simulation>) {
         ServerChannel::Snapshot,
         protocol::encode(&snapshot).unwrap(),
     );
+
+    for (&client_id, session) in &lobby.players {
+        let ack = ServerMessage::InputAck {
+            last_action_id: session.actions.last_id(),
+            last_input_seq: session.last_input_seq,
+        };
+        server.send_message(
+            client_id,
+            ServerChannel::Snapshot,
+            protocol::encode(&ack).unwrap(),
+        );
+    }
 }
 
 fn log_transport_errors(mut errors: MessageReader<NetcodeTransportError>) {

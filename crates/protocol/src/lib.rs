@@ -4,6 +4,13 @@ use bevy_renet2::prelude::{AckConfig, ChannelConfig, ConnectionConfig, SendType}
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sim::{EntityId, PlayerInput, SERVER_TICK_HZ};
 
+mod input;
+
+pub use input::{
+    Action, ActionReceiver, ActionSender, Look, MAX_ACTION_RETRY_TICKS, MAX_INPUT_BYTES,
+    MAX_INPUT_MESSAGES_PER_TICK, MAX_PENDING_ACTIONS, STALE_INPUT_TICKS,
+};
+
 pub const PROTOCOL_ID: u64 = 0x5052_494D_414D_4D50; // No need to update this for local testing phase (current)
 pub const DEFAULT_SERVER_ADDR: &str = "127.0.0.1:42069";
 pub const DEFAULT_MAX_CLIENTS: usize = 1024; // Max renet2 clients
@@ -108,9 +115,13 @@ pub struct PlayerSnapshot {
     pub position: [f32; 3],
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientMessage {
-    Input { tick: u64, input: PlayerInput },
+    Input {
+        seq: u64,
+        input: PlayerInput,
+        actions: Vec<Action>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,13 +137,21 @@ pub enum ServerMessage {
     LocalPlayerAssigned {
         id: EntityId,
     },
+    InputAck {
+        last_action_id: u32,
+        last_input_seq: u64,
+    },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const CLIENT_INPUT: &[u8] = &[0x00, 0xac, 0x02, 0x01, 0x00, 0x01, 0x00, 0x00];
+    const CLIENT_INPUT: &[u8] = &[
+        0x00, 0xac, 0x02, 0x05, 0x80, 0x80, 0x01, 0x01, 0x2a, 0xac, 0x02, 0x78, 0x03, 0x01, 0x80,
+        0x80, 0x01, 0xbf, 0xbb, 0x01,
+    ];
+    const INPUT_ACK: &[u8] = &[0x04, 0x2a, 0xac, 0x02];
     const PLAYER_JOINED: &[u8] = &[
         0x00, 0x2a, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x20, 0x40, 0x00, 0x00, 0x40, 0xc0,
     ];
@@ -146,15 +165,62 @@ mod tests {
     #[test]
     fn client_input_wire_format_is_stable() {
         let message = ClientMessage::Input {
-            tick: 300,
+            seq: 300,
             input: PlayerInput {
-                up: true,
-                left: true,
-                ..PlayerInput::default()
+                buttons: sim::button::UP | sim::button::LEFT,
+                yaw: 16384,
             },
+            actions: vec![Action {
+                id: 42,
+                seq: 300,
+                view_tick: 120,
+                slot: 3,
+                aim: Some(Look {
+                    yaw: 16384,
+                    pitch: -12000,
+                }),
+            }],
         };
 
         assert_eq!(encode(&message).unwrap(), CLIENT_INPUT);
+    }
+
+    #[test]
+    fn maximal_input_fits_without_fragmentation() {
+        let message = ClientMessage::Input {
+            seq: u64::MAX,
+            input: PlayerInput {
+                buttons: u16::MAX,
+                yaw: u16::MAX,
+            },
+            actions: vec![
+                Action {
+                    id: u32::MAX,
+                    seq: u64::MAX,
+                    view_tick: u64::MAX,
+                    slot: u8::MAX,
+                    aim: Some(Look {
+                        yaw: u16::MAX,
+                        pitch: i16::MIN,
+                    }),
+                };
+                MAX_PENDING_ACTIONS
+            ],
+        };
+
+        let encoded = encode(&message).unwrap();
+        assert!(encoded.len() <= 1106);
+        assert!(encoded.len() <= MAX_INPUT_BYTES);
+    }
+
+    #[test]
+    fn input_ack_wire_format_is_stable() {
+        let message = ServerMessage::InputAck {
+            last_action_id: 42,
+            last_input_seq: 300,
+        };
+
+        assert_eq!(encode(&message).unwrap(), INPUT_ACK);
     }
 
     #[test]
