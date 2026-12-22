@@ -226,43 +226,66 @@ fn receive_player_inputs(
     mut pending_actions: ResMut<PendingActions>,
 ) {
     for (&client_id, session) in &mut lobby.players {
-        session.idle_ticks = session.idle_ticks.saturating_add(1);
-        let mut decoded_messages = 0;
-        let mut remaining_actions = MAX_ACTIONS_PER_TICK;
-        while let Some(bytes) = server.receive_message(client_id, ClientChannel::Input) {
-            if decoded_messages == MAX_INPUT_MESSAGES_PER_TICK {
-                continue;
-            }
-            decoded_messages += 1;
-            if bytes.len() > MAX_INPUT_BYTES {
-                continue;
-            }
+        let messages =
+            std::iter::from_fn(|| server.receive_message(client_id, ClientChannel::Input));
+        ingest_player_inputs(
+            client_id,
+            session,
+            &world,
+            messages,
+            &mut pending.0,
+            &mut pending_actions.0,
+        );
+    }
+}
 
-            match protocol::decode::<ClientMessage>(&bytes) {
-                Ok(message) => process_player_input(
-                    session,
-                    world.tick,
-                    world.players.contains_key(&session.entity_id),
-                    message,
-                    &mut remaining_actions,
-                    &mut pending.0,
-                    &mut pending_actions.0,
-                ),
-                Err(err) => warn!("Invalid input from player {}: {}", client_id, err),
-            }
+fn ingest_player_inputs<M>(
+    client_id: ClientId,
+    session: &mut PlayerSession,
+    world: &sim::World,
+    messages: impl IntoIterator<Item = M>,
+    pending: &mut BTreeMap<EntityId, PlayerInput>,
+    pending_actions: &mut Vec<(EntityId, Action)>,
+) where
+    M: AsRef<[u8]>,
+{
+    session.idle_ticks = session.idle_ticks.saturating_add(1);
+    let mut decoded_messages = 0;
+    let mut remaining_actions = MAX_ACTIONS_PER_TICK;
+    for bytes in messages {
+        if decoded_messages >= MAX_INPUT_MESSAGES_PER_TICK {
+            continue;
+        }
+        decoded_messages += 1;
+        let bytes = bytes.as_ref();
+        if bytes.len() > MAX_INPUT_BYTES {
+            continue;
         }
 
-        if session.idle_ticks >= STALE_INPUT_TICKS
-            && let Some(player) = world.players.get(&session.entity_id)
-        {
-            pending.0.insert(
-                session.entity_id,
-                PlayerInput {
-                    buttons: 0,
-                    yaw: player.input.yaw,
-                },
-            );
+        match protocol::decode::<ClientMessage>(bytes) {
+            Ok(message) => process_player_input(
+                session,
+                world.tick,
+                world.players.contains_key(&session.entity_id),
+                message,
+                &mut remaining_actions,
+                pending,
+                pending_actions,
+            ),
+            Err(err) => warn!("Invalid input from player {}: {}", client_id, err),
         }
+    }
+
+    if session.idle_ticks >= STALE_INPUT_TICKS
+        && let Some(player) = world.players.get(&session.entity_id)
+    {
+        pending.insert(
+            session.entity_id,
+            PlayerInput {
+                buttons: 0,
+                yaw: player.input.yaw,
+            },
+        );
     }
 }
 
@@ -398,6 +421,54 @@ fn log_transport_errors(mut errors: MessageReader<NetcodeTransportError>) {
 mod tests {
     use super::*;
 
+    fn session() -> PlayerSession {
+        PlayerSession {
+            entity_id: EntityId(1),
+            last_input_seq: 0,
+            actions: ActionReceiver::default(),
+            idle_ticks: 0,
+            rejected_packets: 0,
+            expired_actions: 0,
+        }
+    }
+
+    fn test_world() -> sim::World {
+        let mut world = sim::World::default();
+        world.spawn(EntityId(1));
+        world.tick = 100;
+        world
+    }
+
+    fn run_ingest(
+        session: &mut PlayerSession,
+        world: &sim::World,
+        messages: Vec<Vec<u8>>,
+    ) -> (BTreeMap<EntityId, PlayerInput>, Vec<(EntityId, Action)>) {
+        let mut pending = BTreeMap::new();
+        let mut pending_actions = Vec::new();
+        ingest_player_inputs(
+            1,
+            session,
+            world,
+            messages,
+            &mut pending,
+            &mut pending_actions,
+        );
+        (pending, pending_actions)
+    }
+
+    fn encoded(message: ClientMessage) -> Vec<u8> {
+        protocol::encode(&message).unwrap()
+    }
+
+    fn encoded_input(seq: u64, input: PlayerInput) -> Vec<u8> {
+        encoded(ClientMessage::Input {
+            seq,
+            input,
+            actions: Vec::new(),
+        })
+    }
+
     fn action(id: u32, seq: u64) -> Action {
         Action {
             id,
@@ -471,5 +542,147 @@ mod tests {
         assert_eq!(session.last_input_seq, 101);
         assert_eq!(session.actions.last_id(), 2);
         assert_eq!(pending_actions, vec![(EntityId(1), action(2, 101))]);
+    }
+
+    #[test]
+    fn newest_sequence_wins_movement() {
+        let first = PlayerInput {
+            buttons: sim::button::UP,
+            yaw: 10,
+        };
+        let newest = PlayerInput {
+            buttons: sim::button::RIGHT,
+            yaw: 30,
+        };
+        let older = PlayerInput {
+            buttons: sim::button::DOWN,
+            yaw: 20,
+        };
+        let mut session = session();
+        let world = test_world();
+
+        let (pending, _) = run_ingest(
+            &mut session,
+            &world,
+            vec![
+                encoded_input(1, first),
+                encoded_input(3, newest),
+                encoded_input(2, older),
+            ],
+        );
+
+        assert_eq!(session.last_input_seq, 3);
+        assert_eq!(pending.get(&EntityId(1)), Some(&newest));
+    }
+
+    #[test]
+    fn stale_input_is_neutralized_while_keeping_yaw() {
+        let mut session = session();
+        session.idle_ticks = STALE_INPUT_TICKS - 1;
+        let mut world = test_world();
+        world.players.get_mut(&EntityId(1)).unwrap().input = PlayerInput {
+            buttons: sim::button::RUN,
+            yaw: 4_242,
+        };
+
+        let (pending, _) = run_ingest(&mut session, &world, Vec::new());
+
+        assert_eq!(session.idle_ticks, STALE_INPUT_TICKS);
+        assert_eq!(
+            pending.get(&EntityId(1)),
+            Some(&PlayerInput {
+                buttons: 0,
+                yaw: 4_242,
+            })
+        );
+    }
+
+    #[test]
+    fn only_the_first_64_messages_are_processed() {
+        let total_messages = MAX_INPUT_MESSAGES_PER_TICK + 1;
+        let messages = (1..=total_messages)
+            .map(|seq| {
+                encoded_input(
+                    u64::try_from(seq).unwrap(),
+                    PlayerInput {
+                        buttons: 0,
+                        yaw: u16::try_from(seq).unwrap(),
+                    },
+                )
+            })
+            .collect();
+        let mut session = session();
+        let world = test_world();
+
+        let (pending, _) = run_ingest(&mut session, &world, messages);
+
+        let expected_seq = u64::try_from(MAX_INPUT_MESSAGES_PER_TICK).unwrap();
+        let expected_yaw = u16::try_from(MAX_INPUT_MESSAGES_PER_TICK).unwrap();
+        assert_eq!(session.last_input_seq, expected_seq);
+        assert_eq!(
+            pending.get(&EntityId(1)),
+            Some(&PlayerInput {
+                buttons: 0,
+                yaw: expected_yaw,
+            })
+        );
+    }
+
+    #[test]
+    fn oversized_packets_are_ignored_and_the_next_good_packet_works() {
+        let mut oversized = encoded_input(1, PlayerInput::default());
+        oversized.resize(MAX_INPUT_BYTES + 1, 0);
+        let mut session = session();
+        let world = test_world();
+
+        let (pending, _) = run_ingest(&mut session, &world, vec![oversized]);
+        assert_eq!(session.last_input_seq, 0);
+        assert!(pending.is_empty());
+
+        let expected = PlayerInput {
+            buttons: sim::button::UP,
+            yaw: 10,
+        };
+        let (pending, _) = run_ingest(&mut session, &world, vec![encoded_input(1, expected)]);
+        assert_eq!(session.last_input_seq, 1);
+        assert_eq!(pending.get(&EntityId(1)), Some(&expected));
+    }
+
+    #[test]
+    fn ingest_rejects_invalid_packets_without_changing_state() {
+        let mut future_seq = action(1, 1);
+        future_seq.seq = u64::MAX;
+        let mut invalid_slot = action(1, 1);
+        invalid_slot.slot = protocol::ACTION_SLOT_COUNT;
+        let mut future_view = action(1, 1);
+        future_view.view_tick = 101;
+        let mut session = session();
+        let world = test_world();
+
+        let (pending, pending_actions) = run_ingest(
+            &mut session,
+            &world,
+            vec![
+                encoded_input(u64::MAX, PlayerInput::default()),
+                encoded(input(1, vec![future_seq])),
+                encoded(input(1, vec![invalid_slot])),
+                encoded(input(1, vec![future_view])),
+            ],
+        );
+
+        assert_eq!(session.last_input_seq, 0);
+        assert_eq!(session.actions.last_id(), 0);
+        assert_eq!(session.rejected_packets, 4);
+        assert!(pending.is_empty());
+        assert!(pending_actions.is_empty());
+
+        let (_, pending_actions) = run_ingest(
+            &mut session,
+            &world,
+            vec![encoded(input(1, vec![action(1, 1)]))],
+        );
+        assert_eq!(session.last_input_seq, 1);
+        assert_eq!(session.actions.last_id(), 1);
+        assert_eq!(pending_actions, vec![(EntityId(1), action(1, 1))]);
     }
 }
