@@ -17,9 +17,9 @@ use bevy_renet2::{
 use clap::Parser;
 use protocol::{
     Action, ActionReceiver, ClientChannel, ClientMessage, DEFAULT_MAX_CLIENTS, DEFAULT_SERVER_ADDR,
-    MAX_INPUT_BYTES, MAX_INPUT_MESSAGES_PER_TICK, MAX_PENDING_ACTIONS, PROTOCOL_ID, PlayerSnapshot,
-    SNAPSHOT_TICK_INTERVAL, STALE_INPUT_TICKS, ServerChannel, ServerMessage, connection_config,
-    validate_input_packet,
+    MAX_ACTIONS_PER_TICK, MAX_INPUT_BYTES, MAX_INPUT_MESSAGES_PER_TICK, MAX_PENDING_ACTIONS,
+    PROTOCOL_ID, PlayerSnapshot, SNAPSHOT_TICK_INTERVAL, STALE_INPUT_TICKS, ServerChannel,
+    ServerMessage, connection_config, validate_input_packet,
 };
 use sim::{EntityId, PlayerInput, SERVER_TICK_HZ};
 
@@ -61,6 +61,7 @@ struct PlayerSession {
     actions: ActionReceiver,
     idle_ticks: u32,
     rejected_packets: u64,
+    expired_actions: usize,
 }
 
 #[derive(Debug, Default, Resource)]
@@ -188,6 +189,7 @@ fn handle_client_events(
                         actions: ActionReceiver::default(),
                         idle_ticks: 0,
                         rejected_packets: 0,
+                        expired_actions: 0,
                     },
                 );
                 server.broadcast_message(
@@ -226,6 +228,7 @@ fn receive_player_inputs(
     for (&client_id, session) in &mut lobby.players {
         session.idle_ticks = session.idle_ticks.saturating_add(1);
         let mut decoded_messages = 0;
+        let mut remaining_actions = MAX_ACTIONS_PER_TICK;
         while let Some(bytes) = server.receive_message(client_id, ClientChannel::Input) {
             if decoded_messages == MAX_INPUT_MESSAGES_PER_TICK {
                 continue;
@@ -241,6 +244,7 @@ fn receive_player_inputs(
                     world.tick,
                     world.players.contains_key(&session.entity_id),
                     message,
+                    &mut remaining_actions,
                     &mut pending.0,
                     &mut pending_actions.0,
                 ),
@@ -267,6 +271,7 @@ fn process_player_input(
     world_tick: u64,
     entity_exists: bool,
     message: ClientMessage,
+    remaining_actions: &mut usize,
     pending: &mut BTreeMap<EntityId, PlayerInput>,
     pending_actions: &mut Vec<(EntityId, Action)>,
 ) {
@@ -301,7 +306,17 @@ fn process_player_input(
     }
 
     let newest_seq = session.last_input_seq.max(seq);
-    let accepted = session.actions.accept(&actions, newest_seq);
+    let (accepted, expired) = session
+        .actions
+        .accept(&actions, newest_seq, *remaining_actions);
+    *remaining_actions = remaining_actions.saturating_sub(accepted.len());
+    if expired > 0 {
+        session.expired_actions = session.expired_actions.saturating_add(expired);
+        debug!(
+            "Expired actions for player {}: expired={} total_expired={}",
+            session.entity_id.0, expired, session.expired_actions
+        );
+    }
     pending_actions.extend(
         accepted
             .into_iter()
@@ -326,7 +341,7 @@ fn step_world(
     let apply_tick = world.tick;
     // TODO: When actions interact, order them by apply tick then entity id; HashMap iteration is arbitrary.
     for (entity_id, action) in actions.0.drain(..) {
-        info!(
+        debug!(
             "Action entity={} id={} slot={} apply_tick={} view_tick={} apply_view_delta={}",
             entity_id.0,
             action.id,
@@ -409,14 +424,17 @@ mod tests {
             actions: ActionReceiver::default(),
             idle_ticks: 0,
             rejected_packets: 0,
+            expired_actions: 0,
         };
         let mut pending = BTreeMap::new();
         let mut pending_actions = Vec::new();
+        let mut budget = MAX_ACTIONS_PER_TICK;
         process_player_input(
             &mut session,
             100,
             true,
             input(100, vec![action(1, 100)]),
+            &mut budget,
             &mut pending,
             &mut pending_actions,
         );
@@ -430,6 +448,7 @@ mod tests {
             100,
             true,
             input(101, vec![invalid_action]),
+            &mut budget,
             &mut pending,
             &mut pending_actions,
         );
@@ -445,6 +464,7 @@ mod tests {
             101,
             true,
             input(101, vec![action(2, 101)]),
+            &mut budget,
             &mut pending,
             &mut pending_actions,
         );

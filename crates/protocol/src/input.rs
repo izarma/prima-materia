@@ -6,6 +6,7 @@ use sim::SERVER_TICK_HZ;
 pub const ACTION_SLOT_COUNT: u8 = 7;
 pub const MAX_SEQ_LEAD: u32 = 30 * SERVER_TICK_HZ;
 pub const MAX_PENDING_ACTIONS: usize = 32;
+pub const MAX_ACTIONS_PER_TICK: usize = 8;
 pub const MAX_ACTION_RETRY_TICKS: u64 = 32;
 pub const STALE_INPUT_TICKS: u32 = 32;
 pub const MAX_INPUT_MESSAGES_PER_TICK: usize = 64;
@@ -116,8 +117,14 @@ pub struct ActionReceiver {
 }
 
 impl ActionReceiver {
-    pub fn accept(&mut self, actions: &[Action], newest_seq: u64) -> Vec<Action> {
+    pub fn accept(
+        &mut self,
+        actions: &[Action],
+        newest_seq: u64,
+        max_actions: usize,
+    ) -> (Vec<Action>, usize) {
         let mut accepted = Vec::new();
+        let mut expired = 0;
         for action in actions {
             if action.id <= self.last_id {
                 continue;
@@ -125,13 +132,18 @@ impl ActionReceiver {
             if Some(action.id) != self.last_id.checked_add(1) {
                 break;
             }
+            if accepted.len() >= max_actions {
+                break;
+            }
             self.last_id = action.id;
             let age = newest_seq.saturating_sub(action.seq);
             if age <= MAX_ACTION_RETRY_TICKS {
                 accepted.push(*action);
+            } else {
+                expired += 1;
             }
         }
-        accepted
+        (accepted, expired)
     }
 
     pub const fn last_id(&self) -> u32 {
@@ -232,7 +244,9 @@ mod tests {
             let bytes = encode(&input(&sender, seq)).unwrap();
             let ClientMessage::Input { actions, .. } = decode(&bytes).unwrap();
             newest_seq = newest_seq.max(seq);
-            delivered.extend(receiver.accept(&actions, newest_seq));
+            let (accepted, expired) = receiver.accept(&actions, newest_seq, MAX_ACTIONS_PER_TICK);
+            assert_eq!(expired, 0);
+            delivered.extend(accepted);
             if seq % 5 == 0 {
                 sender.ack(receiver.last_id());
             }
@@ -246,9 +260,11 @@ mod tests {
     #[test]
     fn first_action_after_idle_is_accepted() {
         let mut receiver = ActionReceiver::default();
-        let accepted = receiver.accept(&[action(1, 10_001)], 10_001);
+        let (accepted, expired) =
+            receiver.accept(&[action(1, 10_001)], 10_001, MAX_ACTIONS_PER_TICK);
 
         assert_eq!(accepted, [action(1, 10_001)]);
+        assert_eq!(expired, 0);
         assert_eq!(receiver.last_id(), 1);
     }
 
@@ -258,36 +274,88 @@ mod tests {
         let first = vec![action(1, 1)];
         let second = vec![action(1, 1), action(2, 2)];
 
-        let accepted = receiver.accept(&second, 2);
+        let (accepted, expired) = receiver.accept(&second, 2, MAX_ACTIONS_PER_TICK);
         assert_eq!(accepted, second);
-        assert!(receiver.accept(&first, 2).is_empty());
-        assert!(receiver.accept(&second, 2).is_empty());
+        assert_eq!(expired, 0);
+        assert!(
+            receiver
+                .accept(&first, 2, MAX_ACTIONS_PER_TICK)
+                .0
+                .is_empty()
+        );
+        assert!(
+            receiver
+                .accept(&second, 2, MAX_ACTIONS_PER_TICK)
+                .0
+                .is_empty()
+        );
         assert_eq!(receiver.last_id(), 2);
     }
 
     #[test]
     fn retry_boundary_and_expired_head_advance_the_ack() {
         let mut boundary_receiver = ActionReceiver::default();
-        let accepted = boundary_receiver.accept(&[action(1, 1)], 33);
+        let (accepted, expired) =
+            boundary_receiver.accept(&[action(1, 1)], 33, MAX_ACTIONS_PER_TICK);
         assert_eq!(accepted, [action(1, 1)]);
+        assert_eq!(expired, 0);
 
         let mut receiver = ActionReceiver::default();
-        let accepted = receiver.accept(&[action(1, 1), action(2, 34)], 34);
+        let (accepted, expired) =
+            receiver.accept(&[action(1, 1), action(2, 34)], 34, MAX_ACTIONS_PER_TICK);
         assert_eq!(accepted, [action(2, 34)]);
+        assert_eq!(expired, 1);
         assert_eq!(receiver.last_id(), 2);
-        assert!(receiver.accept(&[action(2, 34)], 34).is_empty());
+        assert!(
+            receiver
+                .accept(&[action(2, 34)], 34, MAX_ACTIONS_PER_TICK)
+                .0
+                .is_empty()
+        );
     }
 
     #[test]
     fn a_gap_waits_for_the_missing_action() {
         let mut receiver = ActionReceiver::default();
         let gapped = vec![action(1, 1), action(3, 3), action(4, 4)];
-        assert_eq!(receiver.accept(&gapped, 4), [action(1, 1)]);
+        assert_eq!(
+            receiver.accept(&gapped, 4, MAX_ACTIONS_PER_TICK).0,
+            [action(1, 1)]
+        );
         assert_eq!(receiver.last_id(), 1);
 
         let resent = vec![action(2, 2), action(3, 3), action(4, 4)];
-        assert_eq!(receiver.accept(&resent, 4), resent);
+        assert_eq!(receiver.accept(&resent, 4, MAX_ACTIONS_PER_TICK).0, resent);
         assert_eq!(receiver.last_id(), 4);
+    }
+
+    #[test]
+    fn action_cap_spans_calls_and_overflow_arrives_later_exactly_once() {
+        let mut receiver = ActionReceiver::default();
+        let actions: Vec<Action> = (1..=12).map(|id| action(id, u64::from(id))).collect();
+        let mut budget = MAX_ACTIONS_PER_TICK;
+
+        let (first, expired) = receiver.accept(&actions, 12, budget);
+        assert_eq!(expired, 0);
+        budget -= first.len();
+        assert_eq!(first, actions[..MAX_ACTIONS_PER_TICK]);
+        assert_eq!(receiver.last_id(), 8);
+
+        let (capped, expired) = receiver.accept(&actions, 12, budget);
+        assert_eq!(expired, 0);
+        assert!(capped.is_empty());
+        assert_eq!(receiver.last_id(), 8);
+
+        let (later, expired) = receiver.accept(&actions, 12, MAX_ACTIONS_PER_TICK);
+        assert_eq!(expired, 0);
+        assert_eq!(later, actions[MAX_ACTIONS_PER_TICK..]);
+        assert_eq!(receiver.last_id(), 12);
+        assert!(
+            receiver
+                .accept(&actions, 12, MAX_ACTIONS_PER_TICK)
+                .0
+                .is_empty()
+        );
     }
 
     #[test]
@@ -316,12 +384,21 @@ mod tests {
         let mut receiver = ActionReceiver::default();
         assert!(sender.push(1, 0, 0, None));
         assert!(sender.push(2, 0, 1, None));
-        assert_eq!(receiver.accept(&[action(1, 1), action(2, 2)], 2).len(), 2);
+        assert_eq!(
+            receiver
+                .accept(&[action(1, 1), action(2, 2)], 2, MAX_ACTIONS_PER_TICK)
+                .0
+                .len(),
+            2
+        );
 
         assert!(sender.push(3, 0, 2, None));
         let ClientMessage::Input { actions, .. } = input(&sender, 3);
         let third = actions[2];
-        assert_eq!(receiver.accept(&actions, 3), [third]);
+        assert_eq!(
+            receiver.accept(&actions, 3, MAX_ACTIONS_PER_TICK).0,
+            [third]
+        );
         sender.ack(receiver.last_id());
         assert!(sender.pending().is_empty());
 

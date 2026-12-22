@@ -307,7 +307,12 @@ fn send_input(
         sender, latched, ..
     } = &mut *actions;
     for action in latched.drain(..) {
-        sender.push(seq, action.view_tick, action.slot, action.aim);
+        if !sender.push(seq, action.view_tick, action.slot, action.aim) {
+            warn!(
+                "Action input dropped: retry queue full or ID space exhausted (slot={})",
+                action.slot
+            );
+        }
     }
 
     let message = ClientMessage::Input {

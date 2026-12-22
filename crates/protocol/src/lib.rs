@@ -8,8 +8,8 @@ mod input;
 
 pub use input::{
     ACTION_SLOT_COUNT, Action, ActionReceiver, ActionSender, InputRejection, Look,
-    MAX_ACTION_RETRY_TICKS, MAX_INPUT_BYTES, MAX_INPUT_MESSAGES_PER_TICK, MAX_PENDING_ACTIONS,
-    MAX_SEQ_LEAD, STALE_INPUT_TICKS, validate_input_packet,
+    MAX_ACTION_RETRY_TICKS, MAX_ACTIONS_PER_TICK, MAX_INPUT_BYTES, MAX_INPUT_MESSAGES_PER_TICK,
+    MAX_PENDING_ACTIONS, MAX_SEQ_LEAD, STALE_INPUT_TICKS, validate_input_packet,
 };
 
 pub const PROTOCOL_ID: u64 = 0x5052_494D_414D_4D50; // No need to update this for local testing phase (current)
