@@ -1,15 +1,23 @@
+//! Both Shift keys form one logical control. Its initial press emits one dodge in
+//! `DODGE_ACTION_SLOT`; pressing the other Shift key while held does not emit another.
+//! RUN starts only after the client's hold threshold and ends on the final release.
+
 use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 use sim::SERVER_TICK_HZ;
 
+pub const DODGE_ACTION_SLOT: u8 = 0;
 pub const ACTION_SLOT_COUNT: u8 = 7;
 pub const MAX_SEQ_LEAD: u32 = 30 * SERVER_TICK_HZ;
 pub const MAX_PENDING_ACTIONS: usize = 32;
 pub const MAX_ACTIONS_PER_TICK: usize = 8;
 pub const MAX_ACTION_RETRY_TICKS: u64 = 32;
+pub const MAX_REWIND_TICKS: u64 = 64;
 pub const STALE_INPUT_TICKS: u32 = 32;
 pub const MAX_INPUT_MESSAGES_PER_TICK: usize = 64;
+/// Renet2's unreliable transport limit. A maximal input is 1074 B: an 18 B
+/// envelope plus 32 actions at 33 B each. Tests retain 1106 B as a conservative bound.
 pub const MAX_INPUT_BYTES: usize = 1200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

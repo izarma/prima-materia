@@ -7,9 +7,10 @@ use sim::{EntityId, PlayerInput, SERVER_TICK_HZ};
 mod input;
 
 pub use input::{
-    ACTION_SLOT_COUNT, Action, ActionReceiver, ActionSender, InputRejection, Look,
-    MAX_ACTION_RETRY_TICKS, MAX_ACTIONS_PER_TICK, MAX_INPUT_BYTES, MAX_INPUT_MESSAGES_PER_TICK,
-    MAX_PENDING_ACTIONS, MAX_SEQ_LEAD, STALE_INPUT_TICKS, validate_input_packet,
+    ACTION_SLOT_COUNT, Action, ActionReceiver, ActionSender, DODGE_ACTION_SLOT, InputRejection,
+    Look, MAX_ACTION_RETRY_TICKS, MAX_ACTIONS_PER_TICK, MAX_INPUT_BYTES,
+    MAX_INPUT_MESSAGES_PER_TICK, MAX_PENDING_ACTIONS, MAX_REWIND_TICKS, MAX_SEQ_LEAD,
+    STALE_INPUT_TICKS, validate_input_packet,
 };
 
 pub const PROTOCOL_ID: u64 = 0x5052_494D_414D_4D50; // No need to update this for local testing phase (current)
@@ -17,6 +18,7 @@ pub const DEFAULT_SERVER_ADDR: &str = "127.0.0.1:42069";
 pub const DEFAULT_MAX_CLIENTS: usize = 1024; // Max renet2 clients
 pub const SNAPSHOT_HZ: u32 = 32;
 pub const SNAPSHOT_TICK_INTERVAL: u64 = (SERVER_TICK_HZ / SNAPSHOT_HZ) as u64;
+pub const MAX_SNAPSHOT_PLAYERS: usize = 70;
 
 #[allow(clippy::manual_is_multiple_of)]
 const _: () = assert!(SERVER_TICK_HZ % SNAPSHOT_HZ == 0);
@@ -210,8 +212,30 @@ mod tests {
         };
 
         let encoded = encode(&message).unwrap();
+        assert_eq!(encoded.len(), 1074);
         assert!(encoded.len() <= 1106);
         assert!(encoded.len() <= MAX_INPUT_BYTES);
+    }
+
+    #[test]
+    fn maximal_snapshot_chunk_fits_without_fragmentation() {
+        let message = ServerMessage::Snapshot {
+            // Very large (but not theoretical-maximum) ids and ticks still fit
+            // 70 players under the 1200-byte unfragmented limit. Ids are never
+            // reused, so a long-running server reaches these sizes.
+            server_tick: u64::from(u32::MAX),
+            players: vec![
+                PlayerSnapshot {
+                    id: EntityId(u64::from(u32::MAX)),
+                    position: [f32::MAX; 3],
+                };
+                MAX_SNAPSHOT_PLAYERS
+            ],
+        };
+
+        let encoded = encode(&message).unwrap();
+        assert_eq!(encoded.len(), 1197);
+        assert!(encoded.len() <= 1200);
     }
 
     #[test]

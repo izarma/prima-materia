@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     net::{SocketAddr, UdpSocket},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -18,8 +18,8 @@ use clap::Parser;
 use protocol::{
     Action, ActionReceiver, ClientChannel, ClientMessage, DEFAULT_MAX_CLIENTS, DEFAULT_SERVER_ADDR,
     MAX_ACTIONS_PER_TICK, MAX_INPUT_BYTES, MAX_INPUT_MESSAGES_PER_TICK, MAX_PENDING_ACTIONS,
-    PROTOCOL_ID, PlayerSnapshot, SNAPSHOT_TICK_INTERVAL, STALE_INPUT_TICKS, ServerChannel,
-    ServerMessage, connection_config, validate_input_packet,
+    MAX_REWIND_TICKS, MAX_SNAPSHOT_PLAYERS, PROTOCOL_ID, PlayerSnapshot, SNAPSHOT_TICK_INTERVAL,
+    STALE_INPUT_TICKS, ServerChannel, ServerMessage, connection_config, validate_input_packet,
 };
 use sim::{EntityId, PlayerInput, SERVER_TICK_HZ};
 
@@ -54,21 +54,126 @@ struct Lobby {
     next_entity_id: u64,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct InputMetrics {
+    oversized_messages: u64,
+    messages_over_tick_cap: u64,
+    decode_failures: u64,
+    validation_rejections: u64,
+    expired_actions: u64,
+    rewind_clamps: u64,
+}
+
+const ACTION_LATENESS_WINDOW_TICKS: u64 = SERVER_TICK_HZ as u64;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LatenessMetrics {
+    known_samples: u64,
+    unknown_samples: u64,
+    late_actions: u64,
+    total_ticks: u64,
+    max_ticks: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PacketOffsetSample {
+    received_tick: u64,
+    offset: u64,
+}
+
+#[derive(Debug, Default)]
+struct ActionLateness {
+    window: VecDeque<PacketOffsetSample>,
+    /// Tick the effective baseline was last recomputed for. Computing it once
+    /// per tick stops a batch of buffered packets from becoming each other's
+    /// baseline.
+    baseline_tick: u64,
+    /// Most recent non-empty baseline, reused while the window is empty.
+    last_baseline: Option<u64>,
+    metrics: LatenessMetrics,
+    reported_metrics: LatenessMetrics,
+}
+
+impl ActionLateness {
+    /// The offset baseline for actions observed at `world_tick`.
+    ///
+    /// It is recomputed at most once per server tick. When a stall empties the
+    /// window, the last non-empty baseline is reused so the buffered packets
+    /// that follow a hitch are measured against the pre-hitch offset instead of
+    /// being counted as on-time or unknown.
+    fn baseline(&mut self, world_tick: u64) -> Option<u64> {
+        while self.window.front().is_some_and(|sample| {
+            world_tick.saturating_sub(sample.received_tick) >= ACTION_LATENESS_WINDOW_TICKS
+        }) {
+            self.window.pop_front();
+        }
+
+        if world_tick != self.baseline_tick {
+            if let Some(offset) = self.window.iter().map(|sample| sample.offset).min() {
+                self.last_baseline = Some(offset);
+            }
+            self.baseline_tick = world_tick;
+        }
+        self.last_baseline
+    }
+
+    fn observe_packet(
+        &mut self,
+        world_tick: u64,
+        packet_seq: u64,
+        accepted_actions: &[Action],
+        newer_sequence: bool,
+    ) {
+        let baseline = self.baseline(world_tick);
+        for action in accepted_actions {
+            let Some(baseline) = baseline else {
+                self.metrics.unknown_samples = self.metrics.unknown_samples.saturating_add(1);
+                continue;
+            };
+            let action_age = world_tick.saturating_sub(action.seq);
+            let lateness = action_age.saturating_sub(baseline);
+            self.metrics.known_samples = self.metrics.known_samples.saturating_add(1);
+            self.metrics.total_ticks = self.metrics.total_ticks.saturating_add(lateness);
+            self.metrics.max_ticks = self.metrics.max_ticks.max(lateness);
+            if lateness > 0 {
+                self.metrics.late_actions = self.metrics.late_actions.saturating_add(1);
+            }
+        }
+
+        if newer_sequence {
+            self.window.push_back(PacketOffsetSample {
+                received_tick: world_tick,
+                offset: world_tick.saturating_sub(packet_seq),
+            });
+        }
+    }
+}
+
 #[derive(Debug)]
 struct PlayerSession {
     entity_id: EntityId,
     last_input_seq: u64,
     actions: ActionReceiver,
     idle_ticks: u32,
-    rejected_packets: u64,
-    expired_actions: usize,
+    lateness: ActionLateness,
+    metrics: InputMetrics,
+    reported_metrics: InputMetrics,
 }
 
 #[derive(Debug, Default, Resource)]
 struct PendingInputs(BTreeMap<EntityId, PlayerInput>);
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PendingAction {
+    entity_id: EntityId,
+    action: Action,
+    rewind_tick: u64,
+}
+
+/// Actions are applied on arrival in the next simulation step. This is temporary
+/// until scheduled action application is designed.
 #[derive(Debug, Default, Resource)]
-struct PendingActions(Vec<(EntityId, Action)>);
+struct PendingActions(Vec<PendingAction>);
 
 #[derive(Debug, SystemSet, Clone, PartialEq, Eq, Hash)]
 enum ServerSet {
@@ -108,7 +213,7 @@ fn main() -> Result<(), ServerError> {
         FixedUpdate,
         receive_player_inputs.in_set(ServerSet::Receive),
     );
-    app.add_systems(Update, log_transport_errors);
+    app.add_systems(Update, (log_transport_errors, log_input_metrics));
     app.add_systems(FixedUpdate, step_world.in_set(ServerSet::Simulate));
     app.add_systems(FixedUpdate, send_snapshots.in_set(ServerSet::Send));
 
@@ -188,8 +293,9 @@ fn handle_client_events(
                         last_input_seq: 0,
                         actions: ActionReceiver::default(),
                         idle_ticks: 0,
-                        rejected_packets: 0,
-                        expired_actions: 0,
+                        lateness: ActionLateness::default(),
+                        metrics: InputMetrics::default(),
+                        reported_metrics: InputMetrics::default(),
                     },
                 );
                 server.broadcast_message(
@@ -203,7 +309,8 @@ fn handle_client_events(
             }
             ServerEvent::ClientDisconnected { client_id, reason } => {
                 info!("Player {} disconnected: {}", client_id, reason);
-                if let Some(session) = lobby.players.remove(client_id) {
+                if let Some(mut session) = lobby.players.remove(client_id) {
+                    emit_session_metrics(*client_id, &mut session);
                     world.remove(session.entity_id);
                     server.broadcast_message(
                         ServerChannel::Events,
@@ -229,7 +336,6 @@ fn receive_player_inputs(
         let messages =
             std::iter::from_fn(|| server.receive_message(client_id, ClientChannel::Input));
         ingest_player_inputs(
-            client_id,
             session,
             &world,
             messages,
@@ -240,12 +346,11 @@ fn receive_player_inputs(
 }
 
 fn ingest_player_inputs<M>(
-    client_id: ClientId,
     session: &mut PlayerSession,
     world: &sim::World,
     messages: impl IntoIterator<Item = M>,
     pending: &mut BTreeMap<EntityId, PlayerInput>,
-    pending_actions: &mut Vec<(EntityId, Action)>,
+    pending_actions: &mut Vec<PendingAction>,
 ) where
     M: AsRef<[u8]>,
 {
@@ -254,11 +359,15 @@ fn ingest_player_inputs<M>(
     let mut remaining_actions = MAX_ACTIONS_PER_TICK;
     for bytes in messages {
         if decoded_messages >= MAX_INPUT_MESSAGES_PER_TICK {
+            session.metrics.messages_over_tick_cap =
+                session.metrics.messages_over_tick_cap.saturating_add(1);
             continue;
         }
         decoded_messages += 1;
         let bytes = bytes.as_ref();
         if bytes.len() > MAX_INPUT_BYTES {
+            session.metrics.oversized_messages =
+                session.metrics.oversized_messages.saturating_add(1);
             continue;
         }
 
@@ -272,7 +381,9 @@ fn ingest_player_inputs<M>(
                 pending,
                 pending_actions,
             ),
-            Err(err) => warn!("Invalid input from player {}: {}", client_id, err),
+            Err(_) => {
+                session.metrics.decode_failures = session.metrics.decode_failures.saturating_add(1);
+            }
         }
     }
 
@@ -296,7 +407,7 @@ fn process_player_input(
     message: ClientMessage,
     remaining_actions: &mut usize,
     pending: &mut BTreeMap<EntityId, PlayerInput>,
-    pending_actions: &mut Vec<(EntityId, Action)>,
+    pending_actions: &mut Vec<PendingAction>,
 ) {
     let ClientMessage::Input {
         seq,
@@ -304,27 +415,21 @@ fn process_player_input(
         actions,
     } = message;
     if actions.len() > MAX_PENDING_ACTIONS {
-        session.rejected_packets = session.rejected_packets.saturating_add(1);
-        debug!(
-            "Rejected input from player {}: action_count={} rejected_packets={}",
-            session.entity_id.0,
-            actions.len(),
-            session.rejected_packets
-        );
+        session.metrics.validation_rejections =
+            session.metrics.validation_rejections.saturating_add(1);
         return;
     }
-    if let Err(reason) = validate_input_packet(
+    if validate_input_packet(
         seq,
         session.last_input_seq,
         session.idle_ticks,
         world_tick,
         &actions,
-    ) {
-        session.rejected_packets = session.rejected_packets.saturating_add(1);
-        debug!(
-            "Rejected input from player {}: reason={:?} rejected_packets={}",
-            session.entity_id.0, reason, session.rejected_packets
-        );
+    )
+    .is_err()
+    {
+        session.metrics.validation_rejections =
+            session.metrics.validation_rejections.saturating_add(1);
         return;
     }
 
@@ -332,19 +437,28 @@ fn process_player_input(
     let (accepted, expired) = session
         .actions
         .accept(&actions, newest_seq, *remaining_actions);
+    session
+        .lateness
+        .observe_packet(world_tick, seq, &accepted, seq > session.last_input_seq);
     *remaining_actions = remaining_actions.saturating_sub(accepted.len());
     if expired > 0 {
-        session.expired_actions = session.expired_actions.saturating_add(expired);
-        debug!(
-            "Expired actions for player {}: expired={} total_expired={}",
-            session.entity_id.0, expired, session.expired_actions
-        );
+        session.metrics.expired_actions = session
+            .metrics
+            .expired_actions
+            .saturating_add(u64::try_from(expired).unwrap_or(u64::MAX));
     }
-    pending_actions.extend(
-        accepted
-            .into_iter()
-            .map(|action| (session.entity_id, action)),
-    );
+    let earliest_rewind_tick = world_tick.saturating_sub(MAX_REWIND_TICKS);
+    for action in accepted {
+        let rewind_tick = action.view_tick.max(earliest_rewind_tick);
+        if rewind_tick != action.view_tick {
+            session.metrics.rewind_clamps = session.metrics.rewind_clamps.saturating_add(1);
+        }
+        pending_actions.push(PendingAction {
+            entity_id: session.entity_id,
+            action,
+            rewind_tick,
+        });
+    }
 
     if seq > session.last_input_seq && entity_exists {
         session.last_input_seq = seq;
@@ -362,16 +476,23 @@ fn step_world(
     pending.0.clear();
 
     let apply_tick = world.tick;
-    actions.0.sort_by_key(|(entity_id, _)| *entity_id);
-    for (entity_id, action) in actions.0.drain(..) {
+    actions
+        .0
+        .sort_by_key(|pending_action| pending_action.entity_id);
+    for PendingAction {
+        entity_id,
+        action,
+        rewind_tick,
+    } in actions.0.drain(..)
+    {
         debug!(
-            "Action entity={} id={} slot={} apply_tick={} view_tick={} apply_view_delta={}",
+            "Action entity={} id={} slot={} apply_tick={} rewind_tick={} apply_rewind_delta={}",
             entity_id.0,
             action.id,
             action.slot,
             apply_tick,
-            action.view_tick,
-            apply_tick.saturating_sub(action.view_tick)
+            rewind_tick,
+            apply_tick.saturating_sub(rewind_tick)
         );
     }
 }
@@ -381,7 +502,7 @@ fn send_snapshots(mut server: ResMut<RenetServer>, world: Res<Simulation>, lobby
         return;
     }
 
-    let players = world
+    let players: Vec<PlayerSnapshot> = world
         .players
         .iter()
         .map(|(&id, player)| PlayerSnapshot {
@@ -389,14 +510,16 @@ fn send_snapshots(mut server: ResMut<RenetServer>, world: Res<Simulation>, lobby
             position: player.position,
         })
         .collect();
-    let snapshot = ServerMessage::Snapshot {
-        server_tick: world.tick,
-        players,
-    };
-    server.broadcast_message(
-        ServerChannel::Snapshot,
-        protocol::encode(&snapshot).unwrap(),
-    );
+    for chunk in players.chunks(MAX_SNAPSHOT_PLAYERS) {
+        let snapshot = ServerMessage::Snapshot {
+            server_tick: world.tick,
+            players: chunk.to_vec(),
+        };
+        server.broadcast_message(
+            ServerChannel::Snapshot,
+            protocol::encode(&snapshot).unwrap(),
+        );
+    }
 
     for (&client_id, session) in &lobby.players {
         let ack = ServerMessage::InputAck {
@@ -408,6 +531,48 @@ fn send_snapshots(mut server: ResMut<RenetServer>, world: Res<Simulation>, lobby
             ServerChannel::Snapshot,
             protocol::encode(&ack).unwrap(),
         );
+    }
+}
+
+fn emit_session_metrics(client_id: ClientId, session: &mut PlayerSession) {
+    let metrics = session.metrics;
+    let lateness = session.lateness.metrics;
+    info!(
+        "Input metrics client={} entity={} oversized={} over_tick_cap={} decode_failures={} validation_rejections={} expired_actions={} rewind_clamps={} lateness_known={} lateness_unknown={} late_actions={} lateness_total_ticks={} lateness_max_ticks={}",
+        client_id,
+        session.entity_id.0,
+        metrics.oversized_messages,
+        metrics.messages_over_tick_cap,
+        metrics.decode_failures,
+        metrics.validation_rejections,
+        metrics.expired_actions,
+        metrics.rewind_clamps,
+        lateness.known_samples,
+        lateness.unknown_samples,
+        lateness.late_actions,
+        lateness.total_ticks,
+        lateness.max_ticks,
+    );
+    session.reported_metrics = metrics;
+    session.lateness.reported_metrics = lateness;
+}
+
+fn log_input_metrics(time: Res<Time>, mut lobby: ResMut<Lobby>, mut elapsed: Local<f32>) {
+    const REPORT_INTERVAL_SECS: f32 = 5.0;
+
+    *elapsed += time.delta_secs();
+    if *elapsed < REPORT_INTERVAL_SECS {
+        return;
+    }
+    *elapsed = 0.0;
+
+    for (&client_id, session) in &mut lobby.players {
+        if session.metrics == session.reported_metrics
+            && session.lateness.metrics == session.lateness.reported_metrics
+        {
+            continue;
+        }
+        emit_session_metrics(client_id, session);
     }
 }
 
@@ -427,8 +592,9 @@ mod tests {
             last_input_seq: 0,
             actions: ActionReceiver::default(),
             idle_ticks: 0,
-            rejected_packets: 0,
-            expired_actions: 0,
+            lateness: ActionLateness::default(),
+            metrics: InputMetrics::default(),
+            reported_metrics: InputMetrics::default(),
         }
     }
 
@@ -443,17 +609,10 @@ mod tests {
         session: &mut PlayerSession,
         world: &sim::World,
         messages: Vec<Vec<u8>>,
-    ) -> (BTreeMap<EntityId, PlayerInput>, Vec<(EntityId, Action)>) {
+    ) -> (BTreeMap<EntityId, PlayerInput>, Vec<PendingAction>) {
         let mut pending = BTreeMap::new();
         let mut pending_actions = Vec::new();
-        ingest_player_inputs(
-            1,
-            session,
-            world,
-            messages,
-            &mut pending,
-            &mut pending_actions,
-        );
+        ingest_player_inputs(session, world, messages, &mut pending, &mut pending_actions);
         (pending, pending_actions)
     }
 
@@ -494,8 +653,9 @@ mod tests {
             last_input_seq: 0,
             actions: ActionReceiver::default(),
             idle_ticks: 0,
-            rejected_packets: 0,
-            expired_actions: 0,
+            lateness: ActionLateness::default(),
+            metrics: InputMetrics::default(),
+            reported_metrics: InputMetrics::default(),
         };
         let mut pending = BTreeMap::new();
         let mut pending_actions = Vec::new();
@@ -526,7 +686,7 @@ mod tests {
 
         assert_eq!(session.last_input_seq, 100);
         assert_eq!(session.actions.last_id(), 1);
-        assert_eq!(session.rejected_packets, 1);
+        assert_eq!(session.metrics.validation_rejections, 1);
         assert!(pending.is_empty());
         assert!(pending_actions.is_empty());
 
@@ -541,7 +701,14 @@ mod tests {
         );
         assert_eq!(session.last_input_seq, 101);
         assert_eq!(session.actions.last_id(), 2);
-        assert_eq!(pending_actions, vec![(EntityId(1), action(2, 101))]);
+        assert_eq!(
+            pending_actions,
+            vec![PendingAction {
+                entity_id: EntityId(1),
+                action: action(2, 101),
+                rewind_tick: 101 - MAX_REWIND_TICKS,
+            }]
+        );
     }
 
     #[test]
@@ -626,6 +793,63 @@ mod tests {
                 yaw: expected_yaw,
             })
         );
+        assert_eq!(
+            session.metrics,
+            InputMetrics {
+                messages_over_tick_cap: 1,
+                ..InputMetrics::default()
+            }
+        );
+    }
+
+    #[test]
+    fn next_normal_message_is_accepted_after_the_message_cap() {
+        let total_messages = MAX_INPUT_MESSAGES_PER_TICK + 1;
+        let messages = (1..=total_messages)
+            .map(|seq| encoded_input(u64::try_from(seq).unwrap(), PlayerInput::default()))
+            .collect();
+        let mut session = session();
+        let world = test_world();
+        run_ingest(&mut session, &world, messages);
+        assert_eq!(
+            session.last_input_seq,
+            u64::try_from(MAX_INPUT_MESSAGES_PER_TICK).unwrap()
+        );
+
+        let expected = PlayerInput {
+            buttons: sim::button::UP,
+            yaw: 65,
+        };
+        let (pending, _) = run_ingest(&mut session, &world, vec![encoded_input(65, expected)]);
+
+        assert_eq!(session.last_input_seq, 65);
+        assert_eq!(pending.get(&EntityId(1)), Some(&expected));
+        assert_eq!(session.metrics.messages_over_tick_cap, 1);
+    }
+
+    #[test]
+    fn action_discarded_by_message_cap_arrives_through_next_ticks_resend() {
+        let mut messages: Vec<Vec<u8>> = (1..=MAX_INPUT_MESSAGES_PER_TICK)
+            .map(|seq| encoded_input(u64::try_from(seq).unwrap(), PlayerInput::default()))
+            .collect();
+        let capped_action = input(65, vec![action(1, 65)]);
+        messages.push(encoded(capped_action.clone()));
+        let mut session = session();
+        let world = test_world();
+
+        let (_, pending_actions) = run_ingest(&mut session, &world, messages);
+
+        assert!(pending_actions.is_empty());
+        assert_eq!(session.last_input_seq, 64);
+        assert_eq!(session.metrics.messages_over_tick_cap, 1);
+
+        let (_, pending_actions) = run_ingest(&mut session, &world, vec![encoded(capped_action)]);
+
+        assert_eq!(session.last_input_seq, 65);
+        assert_eq!(session.actions.last_id(), 1);
+        assert_eq!(pending_actions.len(), 1);
+        assert_eq!(pending_actions[0].action, action(1, 65));
+        assert_eq!(session.metrics.messages_over_tick_cap, 1);
     }
 
     #[test]
@@ -638,6 +862,13 @@ mod tests {
         let (pending, _) = run_ingest(&mut session, &world, vec![oversized]);
         assert_eq!(session.last_input_seq, 0);
         assert!(pending.is_empty());
+        assert_eq!(
+            session.metrics,
+            InputMetrics {
+                oversized_messages: 1,
+                ..InputMetrics::default()
+            }
+        );
 
         let expected = PlayerInput {
             buttons: sim::button::UP,
@@ -646,6 +877,61 @@ mod tests {
         let (pending, _) = run_ingest(&mut session, &world, vec![encoded_input(1, expected)]);
         assert_eq!(session.last_input_seq, 1);
         assert_eq!(pending.get(&EntityId(1)), Some(&expected));
+    }
+
+    #[test]
+    fn decode_failures_increment_only_their_own_counter() {
+        let mut session = session();
+        let world = test_world();
+
+        let (pending, pending_actions) = run_ingest(&mut session, &world, vec![vec![0x80]]);
+
+        assert!(pending.is_empty());
+        assert!(pending_actions.is_empty());
+        assert_eq!(
+            session.metrics,
+            InputMetrics {
+                decode_failures: 1,
+                ..InputMetrics::default()
+            }
+        );
+    }
+
+    #[test]
+    fn excessive_action_count_is_a_validation_rejection() {
+        let mut session = session();
+        let world = test_world();
+        let message = input(1, vec![action(1, 1); MAX_PENDING_ACTIONS + 1]);
+
+        let (pending, pending_actions) = run_ingest(&mut session, &world, vec![encoded(message)]);
+
+        assert!(pending.is_empty());
+        assert!(pending_actions.is_empty());
+        assert_eq!(
+            session.metrics,
+            InputMetrics {
+                validation_rejections: 1,
+                ..InputMetrics::default()
+            }
+        );
+    }
+
+    #[test]
+    fn expired_actions_increment_only_their_own_counter() {
+        let mut session = session();
+        let world = test_world();
+        let message = input(1 + protocol::MAX_ACTION_RETRY_TICKS + 1, vec![action(1, 1)]);
+
+        let (_, pending_actions) = run_ingest(&mut session, &world, vec![encoded(message)]);
+
+        assert!(pending_actions.is_empty());
+        assert_eq!(
+            session.metrics,
+            InputMetrics {
+                expired_actions: 1,
+                ..InputMetrics::default()
+            }
+        );
     }
 
     #[test]
@@ -672,7 +958,13 @@ mod tests {
 
         assert_eq!(session.last_input_seq, 0);
         assert_eq!(session.actions.last_id(), 0);
-        assert_eq!(session.rejected_packets, 4);
+        assert_eq!(
+            session.metrics,
+            InputMetrics {
+                validation_rejections: 4,
+                ..InputMetrics::default()
+            }
+        );
         assert!(pending.is_empty());
         assert!(pending_actions.is_empty());
 
@@ -683,6 +975,196 @@ mod tests {
         );
         assert_eq!(session.last_input_seq, 1);
         assert_eq!(session.actions.last_id(), 1);
-        assert_eq!(pending_actions, vec![(EntityId(1), action(1, 1))]);
+        assert_eq!(
+            pending_actions,
+            vec![PendingAction {
+                entity_id: EntityId(1),
+                action: action(1, 1),
+                rewind_tick: 100 - MAX_REWIND_TICKS,
+            }]
+        );
+    }
+
+    #[test]
+    fn rewind_tick_is_bounded_and_duplicate_resends_do_not_recount_clamps() {
+        let mut session = session();
+        let world = test_world();
+        let mut ancient = action(1, 1);
+        ancient.view_tick = 0;
+        let mut boundary = action(2, 2);
+        boundary.view_tick = 100 - MAX_REWIND_TICKS;
+        let mut in_range = action(3, 3);
+        in_range.view_tick = 80;
+        let packet = encoded(input(3, vec![ancient, boundary, in_range]));
+
+        let (_, pending_actions) = run_ingest(&mut session, &world, vec![packet.clone()]);
+
+        let rewind_ticks: Vec<u64> = pending_actions
+            .iter()
+            .map(|pending_action| pending_action.rewind_tick)
+            .collect();
+        assert_eq!(
+            rewind_ticks,
+            [100 - MAX_REWIND_TICKS, 100 - MAX_REWIND_TICKS, 80]
+        );
+        assert_eq!(
+            session.metrics,
+            InputMetrics {
+                rewind_clamps: 1,
+                ..InputMetrics::default()
+            }
+        );
+
+        let (_, resent) = run_ingest(&mut session, &world, vec![packet]);
+        assert!(resent.is_empty());
+        assert_eq!(
+            session.metrics,
+            InputMetrics {
+                rewind_clamps: 1,
+                ..InputMetrics::default()
+            }
+        );
+    }
+
+    #[test]
+    fn early_session_rewind_does_not_underflow() {
+        let mut session = session();
+        let mut world = test_world();
+        world.tick = MAX_REWIND_TICKS - 1;
+
+        let (_, pending_actions) = run_ingest(
+            &mut session,
+            &world,
+            vec![encoded(input(1, vec![action(1, 1)]))],
+        );
+
+        assert_eq!(pending_actions[0].rewind_tick, 0);
+        assert_eq!(session.metrics, InputMetrics::default());
+    }
+
+    #[test]
+    fn steady_action_lateness_is_zero_after_an_unknown_first_sample() {
+        let mut lateness = ActionLateness::default();
+
+        lateness.observe_packet(100, 100, &[action(1, 100)], true);
+        lateness.observe_packet(101, 101, &[action(2, 101)], true);
+
+        assert_eq!(
+            lateness.metrics,
+            LatenessMetrics {
+                known_samples: 1,
+                unknown_samples: 1,
+                ..LatenessMetrics::default()
+            }
+        );
+    }
+
+    #[test]
+    fn delayed_packet_does_not_become_its_own_lateness_baseline() {
+        let mut session = session();
+        let mut world = test_world();
+        world.tick = 10;
+        run_ingest(
+            &mut session,
+            &world,
+            vec![encoded_input(10, PlayerInput::default())],
+        );
+
+        world.tick = 100;
+        let (_, pending_actions) = run_ingest(
+            &mut session,
+            &world,
+            vec![encoded(input(20, vec![action(1, 20)]))],
+        );
+
+        assert_eq!(pending_actions.len(), 1);
+        assert_eq!(
+            session.lateness.metrics,
+            LatenessMetrics {
+                known_samples: 1,
+                late_actions: 1,
+                total_ticks: 80,
+                max_ticks: 80,
+                ..LatenessMetrics::default()
+            }
+        );
+
+        world.tick = 101;
+        run_ingest(
+            &mut session,
+            &world,
+            vec![encoded(input(21, vec![action(2, 21)]))],
+        );
+        assert_eq!(session.lateness.metrics.total_ticks, 160);
+        assert_eq!(session.lateness.metrics.known_samples, 2);
+    }
+
+    #[test]
+    fn lateness_window_expires_but_reuses_the_last_baseline() {
+        let mut lateness = ActionLateness::default();
+        lateness.observe_packet(10, 10, &[], true);
+
+        assert_eq!(
+            lateness.baseline(10 + ACTION_LATENESS_WINDOW_TICKS - 1),
+            Some(0)
+        );
+        // Once the only sample expires the window is empty, so the baseline is
+        // reused rather than reporting the next action as unknown.
+        assert_eq!(
+            lateness.baseline(10 + ACTION_LATENESS_WINDOW_TICKS),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn buffered_packets_after_a_long_gap_are_measured_against_the_last_baseline() {
+        let mut lateness = ActionLateness::default();
+
+        // Two steady packets establish an offset of zero as the baseline.
+        lateness.observe_packet(10, 10, &[action(1, 10)], true);
+        lateness.observe_packet(11, 11, &[action(2, 11)], true);
+
+        // 640 ticks of silence expire the whole 128-tick window. The packets
+        // buffered during the stall arrive together at a single tick.
+        let arrival = 11 + 640;
+        let buffered = [12, 13, 14, 15, 16];
+        for (i, &seq) in buffered.iter().enumerate() {
+            let id = u32::try_from(i).unwrap() + 3;
+            lateness.observe_packet(arrival, seq, &[action(id, seq)], true);
+        }
+
+        let expected_total: u64 = buffered.iter().map(|&seq| arrival - seq).sum();
+        assert_eq!(
+            lateness.metrics,
+            LatenessMetrics {
+                known_samples: 6,
+                unknown_samples: 1,
+                late_actions: 5,
+                total_ticks: expected_total,
+                max_ticks: arrival - buffered[0],
+            }
+        );
+    }
+
+    #[test]
+    fn persistent_offset_shift_after_a_hitch_becomes_the_new_baseline() {
+        let mut lateness = ActionLateness::default();
+        lateness.observe_packet(10, 10, &[action(1, 10)], true);
+        lateness.observe_packet(20, 20, &[action(2, 20)], true);
+        lateness.observe_packet(100, 30, &[action(3, 30)], true);
+        assert_eq!(lateness.metrics.total_ticks, 70);
+
+        lateness.observe_packet(150, 80, &[action(4, 80)], true);
+
+        assert_eq!(
+            lateness.metrics,
+            LatenessMetrics {
+                known_samples: 3,
+                unknown_samples: 1,
+                late_actions: 1,
+                total_ticks: 70,
+                max_ticks: 70,
+            }
+        );
     }
 }

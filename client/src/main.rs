@@ -1,13 +1,17 @@
+//! Input is sampled once per rendered frame in `PreUpdate`, then sent from
+//! `FixedUpdate` at 128 Hz. At 60 FPS, about two messages per frame carry identical
+//! movement; Renet may aggregate them into one UDP packet.
+
 use std::{
     collections::{BTreeMap, HashMap},
     net::{SocketAddr, UdpSocket},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(debug_assertions)]
 use bevy::ecs::schedule::{LogLevel, ScheduleBuildSettings};
 use bevy::{
-    input::InputSystems,
+    input::{InputSystems, mouse::MouseMotion},
     prelude::*,
     window::{ExitSystems, PrimaryWindow},
 };
@@ -20,8 +24,9 @@ use bevy_renet2::{
 };
 use clap::Parser;
 use protocol::{
-    ActionSender, ClientChannel, ClientMessage, DEFAULT_SERVER_ADDR, Look, PROTOCOL_ID,
-    PlayerSnapshot, SNAPSHOT_TICK_INTERVAL, ServerChannel, ServerMessage, connection_config,
+    ActionSender, ClientChannel, ClientMessage, DEFAULT_SERVER_ADDR, DODGE_ACTION_SLOT, Look,
+    PROTOCOL_ID, PlayerSnapshot, SNAPSHOT_TICK_INTERVAL, ServerChannel, ServerMessage,
+    connection_config,
 };
 use sim::{EntityId, PlayerInput, SERVER_TICK_HZ, button};
 
@@ -59,6 +64,52 @@ struct LocalInput {
     next_seq: u64,
 }
 
+const SHIFT_RUN_HOLD_THRESHOLD: Duration = Duration::from_millis(150);
+
+#[derive(Debug, Default, Resource)]
+struct ShiftControl {
+    held: bool,
+    held_for: Duration,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ShiftUpdate {
+    dodge: bool,
+    running: bool,
+}
+
+impl ShiftControl {
+    fn update(
+        &mut self,
+        left_down: bool,
+        right_down: bool,
+        just_pressed: bool,
+        delta: Duration,
+    ) -> ShiftUpdate {
+        let dodge = just_pressed && !self.held;
+
+        if !left_down && !right_down {
+            *self = Self::default();
+            return ShiftUpdate {
+                dodge,
+                running: false,
+            };
+        }
+
+        if dodge {
+            self.held = true;
+            self.held_for = Duration::ZERO;
+        } else {
+            self.held_for = self.held_for.saturating_add(delta);
+        }
+
+        ShiftUpdate {
+            dodge,
+            running: self.held_for > SHIFT_RUN_HOLD_THRESHOLD,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LatchedAction {
     view_tick: u64,
@@ -79,17 +130,7 @@ struct ActionBinding {
     aimed: bool,
 }
 
-const ACTION_KEYMAP: [ActionBinding; 8] = [
-    ActionBinding {
-        key: KeyCode::ShiftLeft,
-        slot: 0,
-        aimed: false,
-    },
-    ActionBinding {
-        key: KeyCode::ShiftRight,
-        slot: 0,
-        aimed: false,
-    },
+const ACTION_KEYMAP: [ActionBinding; 6] = [
     ActionBinding {
         key: KeyCode::Space,
         slot: 1,
@@ -122,8 +163,48 @@ const ACTION_KEYMAP: [ActionBinding; 8] = [
     },
 ];
 
-const CAMERA_YAW: f32 = 0.0;
-const CAMERA_PITCH: f32 = -0.73;
+const CAMERA_DISTANCE: f32 = 24.0;
+const MOUSE_LOOK_SENSITIVITY: f32 = 0.002;
+
+#[derive(Debug, Resource)]
+struct CameraState {
+    yaw: f32,
+    pitch: f32,
+}
+
+impl Default for CameraState {
+    fn default() -> Self {
+        Self {
+            yaw: 0.0,
+            pitch: -0.73,
+        }
+    }
+}
+
+impl CameraState {
+    fn apply_mouse_delta(&mut self, delta: Vec2) {
+        self.yaw = (self.yaw - delta.x * MOUSE_LOOK_SENSITIVITY).rem_euclid(std::f32::consts::TAU);
+        self.pitch = (self.pitch - delta.y * MOUSE_LOOK_SENSITIVITY)
+            .clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+    }
+
+    fn look(&self) -> Look {
+        Look {
+            yaw: quantize_yaw(self.yaw),
+            pitch: quantize_pitch(self.pitch),
+        }
+    }
+
+    fn rotation(&self) -> Quat {
+        Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0)
+    }
+}
+
+fn camera_transform(target: Vec3, state: &CameraState) -> Transform {
+    let rotation = state.rotation();
+    Transform::from_translation(target + rotation * Vec3::Z * CAMERA_DISTANCE)
+        .with_rotation(rotation)
+}
 
 #[derive(Debug, Default, Resource)]
 struct SnapshotBuffer {
@@ -146,6 +227,8 @@ fn main() -> Result<(), ClientError> {
     app.init_resource::<SnapshotBuffer>();
     app.init_resource::<PlayerMap>();
     app.init_resource::<LocalInput>();
+    app.init_resource::<ShiftControl>();
+    app.init_resource::<CameraState>();
     app.init_resource::<ClientActions>();
 
     app.add_systems(Startup, setup_scene);
@@ -153,6 +236,7 @@ fn main() -> Result<(), ClientError> {
         PreUpdate,
         (
             receive_server_messages.after(RenetReceive),
+            update_mouse_look.after(InputSystems),
             gather_input.after(InputSystems),
         )
             .chain()
@@ -163,6 +247,7 @@ fn main() -> Result<(), ClientError> {
         Update,
         (
             interpolate_players,
+            follow_local_player.after(interpolate_players),
             update_network_title.run_if(client_connected),
             log_transport_errors,
         ),
@@ -233,8 +318,38 @@ fn setup_scene(
     ));
     commands.spawn((
         Camera3d::default(),
-        Transform::from_xyz(0.0, 16.0, 18.0).looking_at(Vec3::ZERO, Vec3::Y),
+        camera_transform(Vec3::ZERO, &CameraState::default()),
     ));
+}
+
+fn update_mouse_look(mut mouse_motion: MessageReader<MouseMotion>, mut state: ResMut<CameraState>) {
+    let delta = mouse_motion
+        .read()
+        .fold(Vec2::ZERO, |total, motion| total + motion.delta);
+    state.apply_mouse_delta(delta);
+}
+
+fn follow_local_player(
+    state: Res<CameraState>,
+    buffer: Res<SnapshotBuffer>,
+    player_map: Res<PlayerMap>,
+    players: Query<&Transform, With<PlayerView>>,
+    mut cameras: Query<&mut Transform, (With<Camera3d>, Without<PlayerView>)>,
+) {
+    let Some(local_id) = buffer.local_id else {
+        return;
+    };
+    let Some(&player_entity) = player_map.0.get(&local_id) else {
+        return;
+    };
+    let Ok(player) = players.get(player_entity) else {
+        return;
+    };
+    let Ok(mut camera) = cameras.single_mut() else {
+        return;
+    };
+
+    *camera = camera_transform(player.translation, &state);
 }
 
 fn quantize_yaw(rad: f32) -> u16 {
@@ -246,18 +361,38 @@ fn quantize_pitch(pitch: f32) -> i16 {
     (pitch.to_degrees().clamp(-90.0, 90.0) / 90.0 * 32767.0).round() as i16
 }
 
-fn current_camera_look() -> Look {
-    Look {
-        yaw: quantize_yaw(CAMERA_YAW),
-        pitch: quantize_pitch(CAMERA_PITCH),
-    }
-}
-
 fn gather_input(
+    time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
+    camera: Res<CameraState>,
     buffer: Res<SnapshotBuffer>,
     mut input: ResMut<LocalInput>,
+    mut shift: ResMut<ShiftControl>,
     mut actions: ResMut<ClientActions>,
+) {
+    let shift = shift.update(
+        keys.pressed(KeyCode::ShiftLeft),
+        keys.pressed(KeyCode::ShiftRight),
+        keys.just_pressed(KeyCode::ShiftLeft) || keys.just_pressed(KeyCode::ShiftRight),
+        time.delta(),
+    );
+    apply_frame_input(
+        &keys,
+        buffer.render_tick.unwrap_or(0.0) as u64,
+        camera.look(),
+        shift,
+        &mut input,
+        &mut actions,
+    );
+}
+
+fn apply_frame_input(
+    keys: &ButtonInput<KeyCode>,
+    view_tick: u64,
+    look: Look,
+    shift: ShiftUpdate,
+    input: &mut LocalInput,
+    actions: &mut ClientActions,
 ) {
     let mut buttons = 0;
     if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
@@ -272,17 +407,22 @@ fn gather_input(
     if keys.pressed(KeyCode::KeyD) || keys.pressed(KeyCode::ArrowRight) {
         buttons |= button::RIGHT;
     }
-    if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
+    if shift.running {
         buttons |= button::RUN;
     }
 
-    let look = current_camera_look();
     input.state = PlayerInput {
         buttons,
         yaw: look.yaw,
     };
 
-    let view_tick = buffer.render_tick.unwrap_or(0.0) as u64;
+    if shift.dodge {
+        actions.latched.push(LatchedAction {
+            view_tick,
+            slot: DODGE_ACTION_SLOT,
+            aim: None,
+        });
+    }
     for binding in &ACTION_KEYMAP {
         if keys.just_pressed(binding.key) {
             actions.latched.push(LatchedAction {
@@ -361,25 +501,31 @@ fn receive_server_messages(
             Ok(ServerMessage::Snapshot {
                 server_tick,
                 players,
-            }) => {
-                buffer.snapshots.insert(server_tick, players);
-                if let Some((&newest_tick, _)) = buffer.snapshots.last_key_value() {
-                    while let Some((&oldest_tick, _)) = buffer.snapshots.first_key_value() {
-                        if buffer.snapshots.len() > 1
-                            && newest_tick.saturating_sub(oldest_tick) > MAX_SNAPSHOT_BUFFER_TICKS
-                        {
-                            buffer.snapshots.pop_first();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
+            }) => merge_snapshot(&mut buffer, server_tick, players),
             Ok(ServerMessage::InputAck { last_action_id, .. }) => {
                 actions.sender.ack(last_action_id);
             }
             Ok(_) => {}
-            Err(err) => warn!("Invalid server snapshot message: {}", err),
+            Err(err) => warn!("Invalid server snapshot or input ack: {}", err),
+        }
+    }
+}
+
+fn merge_snapshot(buffer: &mut SnapshotBuffer, server_tick: u64, players: Vec<PlayerSnapshot>) {
+    buffer
+        .snapshots
+        .entry(server_tick)
+        .or_default()
+        .extend(players);
+    if let Some((&newest_tick, _)) = buffer.snapshots.last_key_value() {
+        while let Some((&oldest_tick, _)) = buffer.snapshots.first_key_value() {
+            if buffer.snapshots.len() > 1
+                && newest_tick.saturating_sub(oldest_tick) > MAX_SNAPSHOT_BUFFER_TICKS
+            {
+                buffer.snapshots.pop_first();
+            } else {
+                break;
+            }
         }
     }
 }
@@ -454,9 +600,6 @@ fn interpolate_players(
         }
     };
 
-    let before = buffer.snapshots.range(..=render_tick as u64).next_back();
-    let after = buffer.snapshots.range((render_tick as u64 + 1)..).next();
-
     for (view, mut transform) in &mut players {
         if Some(view.id) == buffer.local_id {
             if let Some((_, snapshots)) = buffer.snapshots.last_key_value()
@@ -469,32 +612,47 @@ fn interpolate_players(
             continue;
         }
 
-        let position = match (before, after) {
-            (Some((&tick_a, snapshots_a)), Some((&tick_b, snapshots_b))) => {
-                let a = snapshots_a.iter().find(|p| p.id == view.id);
-                let b = snapshots_b.iter().find(|p| p.id == view.id);
-                match (a, b) {
-                    (Some(a), Some(b)) => {
-                        let alpha =
-                            ((render_tick - tick_a as f64) / (tick_b - tick_a) as f64) as f32;
-                        Vec3::from_array(a.position).lerp(Vec3::from_array(b.position), alpha)
-                    }
-                    (Some(a), None) => Vec3::from_array(a.position),
-                    (None, Some(b)) => Vec3::from_array(b.position),
-                    (None, None) => continue,
-                }
-            }
-            (Some((_, snapshots)), None) | (None, Some((_, snapshots))) => {
-                if let Some(snapshot) = snapshots.iter().find(|p| p.id == view.id) {
-                    Vec3::from_array(snapshot.position)
-                } else {
-                    continue;
-                }
-            }
-            (None, None) => continue,
-        };
+        if let Some(position) = interpolate_position(&buffer.snapshots, render_tick, view.id) {
+            transform.translation = position;
+        }
+    }
+}
 
-        transform.translation = position;
+fn interpolate_position(
+    snapshots: &BTreeMap<u64, Vec<PlayerSnapshot>>,
+    render_tick: f64,
+    id: EntityId,
+) -> Option<Vec3> {
+    // A lost chunk means a player can be missing from some ticks. Search
+    // backward and forward from the render tick for the nearest tick on each
+    // side that still contains the player, stopping at the first match.
+    let floor = render_tick as u64;
+    let before = snapshots
+        .range(..=floor)
+        .rev()
+        .find_map(|(&tick, tick_snapshots)| {
+            tick_snapshots
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| (tick, Vec3::from_array(p.position)))
+        });
+    let after = snapshots
+        .range(floor.saturating_add(1)..)
+        .find_map(|(&tick, tick_snapshots)| {
+            tick_snapshots
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| (tick, Vec3::from_array(p.position)))
+        });
+
+    match (before, after) {
+        (Some((tick_a, a)), Some((tick_b, b))) => {
+            let alpha = ((render_tick - tick_a as f64) / (tick_b - tick_a) as f64) as f32;
+            Some(a.lerp(b, alpha))
+        }
+        (Some((_, a)), None) => Some(a),
+        (None, Some((_, b))) => Some(b),
+        (None, None) => None,
     }
 }
 
@@ -526,5 +684,285 @@ fn update_network_title(
 fn log_transport_errors(mut errors: MessageReader<NetcodeTransportError>) {
     for error in errors.read() {
         error!("Netcode transport error: {}", error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(id: u64) -> PlayerSnapshot {
+        PlayerSnapshot {
+            id: EntityId(id),
+            position: [id as f32, 0.5, 0.0],
+        }
+    }
+
+    #[test]
+    fn yaw_quantization_wraps_at_zero_and_a_full_turn() {
+        assert_eq!(quantize_yaw(0.0), 0);
+        assert_eq!(quantize_yaw(std::f32::consts::TAU), 0);
+        assert_eq!(quantize_yaw(std::f32::consts::FRAC_PI_2), 16_384);
+    }
+
+    #[test]
+    fn pitch_quantization_clamps_to_straight_up_and_down() {
+        assert_eq!(quantize_pitch(std::f32::consts::FRAC_PI_2), 32_767);
+        assert_eq!(quantize_pitch(-std::f32::consts::FRAC_PI_2), -32_767);
+        assert_eq!(quantize_pitch(std::f32::consts::PI), 32_767);
+        assert_eq!(quantize_pitch(-std::f32::consts::PI), -32_767);
+    }
+
+    #[test]
+    fn mouse_motion_updates_camera_state_and_clamps_pitch() {
+        let mut camera = CameraState::default();
+        camera.apply_mouse_delta(Vec2::new(25.0, -10.0));
+
+        let expected_yaw = (-25.0 * MOUSE_LOOK_SENSITIVITY).rem_euclid(std::f32::consts::TAU);
+        assert!((camera.yaw - expected_yaw).abs() <= f32::EPSILON);
+        assert!((camera.pitch - -0.71).abs() <= f32::EPSILON);
+        assert_eq!(camera.look().yaw, quantize_yaw(expected_yaw));
+
+        camera.apply_mouse_delta(Vec2::new(0.0, -10_000.0));
+        assert_eq!(camera.pitch, std::f32::consts::FRAC_PI_2);
+        camera.apply_mouse_delta(Vec2::new(0.0, 10_000.0));
+        assert_eq!(camera.pitch, -std::f32::consts::FRAC_PI_2);
+    }
+
+    #[test]
+    fn camera_follows_and_looks_at_the_local_player() {
+        let mut app = App::new();
+        app.init_resource::<CameraState>();
+        app.init_resource::<SnapshotBuffer>();
+        app.init_resource::<PlayerMap>();
+        app.add_systems(Update, follow_local_player);
+
+        let local_id = EntityId(7);
+        app.world_mut().resource_mut::<SnapshotBuffer>().local_id = Some(local_id);
+        let target = Vec3::new(12.0, 0.5, -8.0);
+        let local_player = app
+            .world_mut()
+            .spawn((
+                PlayerView { id: local_id },
+                Transform::from_translation(target),
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<PlayerMap>()
+            .0
+            .insert(local_id, local_player);
+        app.world_mut().spawn((
+            PlayerView { id: EntityId(8) },
+            Transform::from_xyz(-30.0, 0.5, 20.0),
+        ));
+        let camera = app
+            .world_mut()
+            .spawn((Camera3d::default(), Transform::default()))
+            .id();
+        app.world_mut()
+            .resource_mut::<CameraState>()
+            .apply_mouse_delta(Vec2::new(75.0, -20.0));
+
+        app.update();
+
+        let transform = app.world().get::<Transform>(camera).unwrap();
+        let forward = transform.rotation * -Vec3::Z;
+        let to_target = (target - transform.translation).normalize();
+        assert!(forward.distance(to_target) <= 1e-5);
+        assert!((transform.translation.distance(target) - CAMERA_DISTANCE).abs() <= 1e-5);
+    }
+
+    #[test]
+    fn aimed_action_uses_the_same_frames_camera_look_as_movement() {
+        let mut camera = CameraState::default();
+        camera.apply_mouse_delta(Vec2::new(123.0, -45.0));
+        let look = camera.look();
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::KeyW);
+        keys.press(KeyCode::Digit1);
+        let mut input = LocalInput::default();
+        let mut actions = ClientActions::default();
+
+        apply_frame_input(
+            &keys,
+            77,
+            look,
+            ShiftUpdate::default(),
+            &mut input,
+            &mut actions,
+        );
+
+        assert_eq!(input.state.yaw, look.yaw);
+        assert_eq!(input.state.buttons, button::UP);
+        assert_eq!(actions.latched.len(), 1);
+        assert_eq!(actions.latched[0].view_tick, 77);
+        assert_eq!(actions.latched[0].slot, 3);
+        assert_eq!(actions.latched[0].aim, Some(look));
+    }
+
+    #[test]
+    fn shift_tap_emits_one_dodge_without_run() {
+        let mut shift = ShiftControl::default();
+
+        assert_eq!(
+            shift.update(true, false, true, Duration::ZERO),
+            ShiftUpdate {
+                dodge: true,
+                running: false,
+            }
+        );
+        assert_eq!(
+            shift.update(false, false, false, Duration::from_millis(16)),
+            ShiftUpdate::default()
+        );
+    }
+
+    #[test]
+    fn shift_press_and_release_within_one_frame_still_emits_a_dodge() {
+        let mut shift = ShiftControl::default();
+
+        // `pressed` is false because the key was already released, but the
+        // just-pressed transition is still visible and must trigger a dodge.
+        assert_eq!(
+            shift.update(false, false, true, Duration::ZERO),
+            ShiftUpdate {
+                dodge: true,
+                running: false,
+            }
+        );
+        assert!(!shift.held);
+        assert_eq!(shift.held_for, Duration::ZERO);
+    }
+
+    #[test]
+    fn shift_run_starts_only_beyond_the_hold_threshold() {
+        let mut shift = ShiftControl::default();
+        assert!(shift.update(true, false, true, Duration::ZERO).dodge);
+
+        let at_threshold = shift.update(true, false, false, SHIFT_RUN_HOLD_THRESHOLD);
+        assert!(!at_threshold.running);
+        assert!(!at_threshold.dodge);
+
+        let beyond_threshold = shift.update(true, false, false, Duration::from_nanos(1));
+        assert!(beyond_threshold.running);
+        assert!(!beyond_threshold.dodge);
+    }
+
+    #[test]
+    fn second_shift_press_does_not_emit_another_dodge() {
+        let mut shift = ShiftControl::default();
+        assert!(shift.update(true, false, true, Duration::ZERO).dodge);
+
+        let update = shift.update(true, true, true, Duration::ZERO);
+
+        assert_eq!(update, ShiftUpdate::default());
+    }
+
+    #[test]
+    fn releasing_either_shift_preserves_the_other_key_hold() {
+        let mut shift = ShiftControl::default();
+        assert!(shift.update(true, true, true, Duration::ZERO).dodge);
+
+        assert_eq!(
+            shift.update(true, false, false, Duration::ZERO),
+            ShiftUpdate::default()
+        );
+        assert!(shift.held);
+        assert_eq!(
+            shift.update(false, true, true, Duration::ZERO),
+            ShiftUpdate::default()
+        );
+        assert!(shift.held);
+    }
+
+    #[test]
+    fn final_shift_release_resets_the_logical_control() {
+        let mut shift = ShiftControl::default();
+        shift.update(true, true, true, Duration::ZERO);
+        shift.update(false, true, false, SHIFT_RUN_HOLD_THRESHOLD);
+        shift.update(false, true, false, Duration::from_nanos(1));
+        assert!(shift.update(false, true, false, Duration::ZERO).running);
+
+        assert_eq!(
+            shift.update(false, false, false, Duration::ZERO),
+            ShiftUpdate::default()
+        );
+        assert!(!shift.held);
+        assert_eq!(shift.held_for, Duration::ZERO);
+        assert!(shift.update(false, true, true, Duration::ZERO).dodge);
+    }
+
+    #[test]
+    fn out_of_order_snapshot_chunks_merge_into_the_full_world() {
+        let players: Vec<PlayerSnapshot> = (0..100).map(snapshot).collect();
+        let mut buffer = SnapshotBuffer::default();
+
+        merge_snapshot(&mut buffer, 120, players[50..].to_vec());
+        merge_snapshot(&mut buffer, 120, players[..50].to_vec());
+
+        let merged = &buffer.snapshots[&120];
+        assert_eq!(merged.len(), 100);
+        let mut ids: Vec<u64> = merged.iter().map(|player| player.id.0).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_missing_chunk_produces_a_partial_tick_without_erasing_prior_ticks() {
+        let players: Vec<PlayerSnapshot> = (0..100).map(snapshot).collect();
+        let mut buffer = SnapshotBuffer::default();
+        merge_snapshot(&mut buffer, 116, players.clone());
+
+        merge_snapshot(&mut buffer, 120, players[50..].to_vec());
+
+        assert_eq!(buffer.snapshots[&116].len(), 100);
+        assert_eq!(buffer.snapshots[&120].len(), 50);
+        assert!(
+            buffer.snapshots[&120]
+                .iter()
+                .all(|player| player.id.0 >= 50)
+        );
+    }
+
+    #[test]
+    fn interpolation_bridges_a_missing_tick_instead_of_snapping() {
+        let mut snapshots: BTreeMap<u64, Vec<PlayerSnapshot>> = BTreeMap::new();
+        snapshots.insert(
+            0,
+            vec![PlayerSnapshot {
+                id: EntityId(1),
+                position: [0.0, 0.5, 0.0],
+            }],
+        );
+        // Tick 4 is missing player 1 (its chunk was lost) but holds player 2.
+        snapshots.insert(
+            4,
+            vec![PlayerSnapshot {
+                id: EntityId(2),
+                position: [100.0, 0.5, 100.0],
+            }],
+        );
+        snapshots.insert(
+            8,
+            vec![PlayerSnapshot {
+                id: EntityId(1),
+                position: [8.0, 0.5, 0.0],
+            }],
+        );
+
+        // Player 1 interpolates across the missing tick instead of pausing.
+        let position = interpolate_position(&snapshots, 4.0, EntityId(1)).unwrap();
+        assert!((position.x - 4.0).abs() <= f32::EPSILON);
+        assert!((position.y - 0.5).abs() <= f32::EPSILON);
+        assert!((position.z - 0.0).abs() <= f32::EPSILON);
+
+        // Player 2 is only present at tick 4, so it snaps to that position.
+        let other = interpolate_position(&snapshots, 4.0, EntityId(2)).unwrap();
+        assert!((other.x - 100.0).abs() <= f32::EPSILON);
+        assert!((other.y - 0.5).abs() <= f32::EPSILON);
+        assert!((other.z - 100.0).abs() <= f32::EPSILON);
+
+        // A player absent from every tick is not drawn.
+        assert!(interpolate_position(&snapshots, 4.0, EntityId(3)).is_none());
     }
 }

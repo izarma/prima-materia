@@ -7,8 +7,10 @@ max_clients := "1024"
 # Local network impairment defaults (applied to loopback).
 net_iface := "lo"
 net_delay := "400ms"
-net_jitter := "20ms"
-net_loss := "40%"
+net_jitter := "150ms"
+net_loss := "30%"
+net_reorder := "10%"
+net_duplicate := "2%"
 
 alias b := build
 alias c := run-client
@@ -42,8 +44,8 @@ run-client server=server_addr:
     cargo run -p client -- --server "{{server}}"
 
 # Add latency/jitter/loss to local loopback traffic (requires sudo and tc).
-net-impair delay=net_delay jitter=net_jitter loss=net_loss iface=net_iface:
-    sudo tc qdisc replace dev "{{iface}}" root netem delay "{{delay}}" "{{jitter}}" loss "{{loss}}"
+net-impair delay=net_delay jitter=net_jitter loss=net_loss iface=net_iface reorder=net_reorder duplicate=net_duplicate:
+    sudo tc qdisc replace dev "{{iface}}" root netem delay "{{delay}}" "{{jitter}}" loss "{{loss}}" reorder "{{reorder}}" duplicate "{{duplicate}}"
 # Remove the local network impairment added by `net-impair`.
 net-clear iface=net_iface:
     sudo tc qdisc del dev "{{iface}}" root 2>/dev/null || true
